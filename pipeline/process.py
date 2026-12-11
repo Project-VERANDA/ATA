@@ -375,6 +375,10 @@ if not WHISPERX_MODEL_PATH.exists():
     logger.warning("❌ large-v3 model NOT found. Searching for alternatives...")
     
     fallback_candidates = [
+        "Systran--faster-whisper-medium",
+        "Systran--faster-whisper-small",
+        "Systran--faster-whisper-base",
+        "Systran--faster-whisper-tiny",
         "models--Systran--faster-whisper-tiny",
         "models--Systran--faster-whisper-base",
         "models--Systran--faster-whisper-small",
