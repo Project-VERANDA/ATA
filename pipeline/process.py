@@ -574,6 +574,381 @@ def merge_consecutive_speaker_segments(segments, max_gap_seconds=2.0):
     return merged_segments
 
 
+# --- BEGIN diarization helpers ---
+#: Speaker-count range handed to the diarizer. pyannote *estimates* the number of
+#: speakers inside [min, max], so a wide range is a guard rail, not a guess. Override per
+#: run with --min-speakers/--max-speakers/--num-speakers, or service-wide via the env vars.
+DEFAULT_MIN_SPEAKERS = int(os.getenv('ATA_MIN_SPEAKERS', '2'))
+DEFAULT_MAX_SPEAKERS = int(os.getenv('ATA_MAX_SPEAKERS', '10'))
+#: Diarization turns shorter than this (seconds) are dropped as numerical dust. This used
+#: to be 0.5 s, which deleted short replies ("Yes.", "Okay.") before speakers were assigned.
+MIN_DIARIZATION_TURN_S = float(os.getenv('ATA_MIN_TURN_S', '0.1'))
+
+
+def resolve_speaker_bounds(min_speakers=None, max_speakers=None, num_speakers=None):
+    """Returns the speaker-count keyword arguments for the pyannote call.
+
+    Unset values fall back to DEFAULT_MIN/MAX_SPEAKERS. Giving only one bound adjusts the
+    other default so the range stays valid. ``num_speakers`` pins the count exactly (pyannote
+    then ignores min/max), so combining it with them is rejected as ambiguous.
+
+    Raises:
+        ValueError: on an impossible combination (caller reports it, e.g. ``parser.error``).
+    """
+    if num_speakers is not None:
+        if min_speakers is not None or max_speakers is not None:
+            raise ValueError("Use either an exact speaker count (--num-speakers) "
+                             "or a range (--min-speakers/--max-speakers), not both.")
+        if int(num_speakers) < 1:
+            raise ValueError("The speaker count must be at least 1.")
+        return {"num_speakers": int(num_speakers)}
+    lo = DEFAULT_MIN_SPEAKERS if min_speakers is None else int(min_speakers)
+    hi = DEFAULT_MAX_SPEAKERS if max_speakers is None else int(max_speakers)
+    if min_speakers is None:
+        lo = min(lo, hi)            # only a maximum was given: lower the default minimum
+    if max_speakers is None:
+        hi = max(hi, lo)            # only a minimum was given: raise the default maximum
+    if lo < 1 or hi < lo:
+        raise ValueError(f"Invalid speaker range: min={lo}, max={hi}.")
+    return {"min_speakers": lo, "max_speakers": hi}
+
+
+def diarization_turns(diarize_output, min_turn_s=None):
+    """Flat ``[{'start', 'end', 'speaker'}, ...]`` from a pyannote result.
+
+    Prefers ``exclusive_speaker_diarization`` (no overlapping turns), which maps cleanly onto
+    one-speaker-per-word transcripts; falls back to ``speaker_diarization`` and to a bare
+    ``Annotation`` (older/legacy pipelines).
+    """
+    if min_turn_s is None:
+        min_turn_s = MIN_DIARIZATION_TURN_S
+    annotation = getattr(diarize_output, "exclusive_speaker_diarization", None)
+    if annotation is None:
+        annotation = getattr(diarize_output, "speaker_diarization", diarize_output)
+    return [{'start': turn.start, 'end': turn.end, 'speaker': speaker}
+            for turn, _, speaker in annotation.itertracks(yield_label=True)
+            if turn.end - turn.start >= min_turn_s]
+
+
+_SPEAKER_LINE = re.compile(r"^\s*(SPEAKER_\w+)\s*:\s*(.*)$")
+
+
+def parse_transcript_lines(text):
+    """``[(speaker, content), ...]`` from a ``SPEAKER_xx: text`` transcript without losing text.
+
+    Labels other than ``SPEAKER_<digits>`` are accepted. A non-empty line WITHOUT a label
+    continues the previous speaker's turn (before any label it belongs to SPEAKER_UNKNOWN).
+    Such lines used to be dropped silently. Only a count is logged, never the text.
+    """
+    parsed, current, unlabeled = [], None, 0
+    for raw in text.strip().split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        match = _SPEAKER_LINE.match(line)
+        if match:
+            current, content = match.group(1), match.group(2)
+        else:
+            unlabeled += 1
+            current, content = current or "SPEAKER_UNKNOWN", line
+        if content:
+            parsed.append((current, content))
+    if unlabeled:
+        logger.warning(f"{unlabeled} transcript line(s) had no speaker label and were "
+                       f"attached to the previous speaker's turn.")
+    return parsed
+# --- END diarization helpers ---
+
+
+# --- BEGIN speaker-turn rebuilding ---
+# Whisper segments are cut by pauses, not by speaker, so one segment can span several
+# turns. WhisperX gives the segment ONE speaker (most overlap) but also labels every
+# word. These helpers (1) re-cut segments along the word labels, (2) estimate the cuts
+# for segments the aligner left without words, (3) guarantee every segment ends up with
+# a speaker, and (4) count what happened. The counts never contain transcript text.
+
+#: Sentence-final punctuation (optionally followed by closing quotes/brackets) at the end of a word.
+_SENT_END = re.compile(r"(?:[.!?…]+|—|--)[\"'”’)\]]*$")
+#: One sentence of running text (keeps closing quotes; "3.5" and "e.g.x" are not split).
+_SENT_RE = re.compile(r"\S.*?(?:[.!?…]+[\"'”’)\]]*(?=\s|$)|$)", re.S)
+
+_SPEAKER_STAT_KEYS = ("segments_in", "segments_out", "segments_with_words", "mixed_segments",
+                      "split_segments", "relabeled_words", "unaligned_segments",
+                      "estimated_splits", "unlabeled_segments")
+
+SPEAKER_WARNING_TEXT = {
+    "alignment_failed": "Word alignment failed or was skipped: there are no word timestamps. "
+                        "Speaker turns inside segments are estimated from sentence lengths, and "
+                        "audio redaction has no word times.",
+    "segments_unaligned": "Some segments have no word timestamps; their speaker turns are estimated "
+                          "and audio redaction cannot locate their words.",
+    "speaker_turns_estimated": "Speaker turns in segments without word timestamps were estimated "
+                               "from sentence lengths (approximate timing).",
+}
+
+
+def _bump(stats, key, n=1):
+    if stats is not None:
+        stats[key] = stats.get(key, 0) + n
+
+
+def _fill_labels(labels, fallback=None):
+    """Replaces missing labels (None) by the previous label, else the next one, else ``fallback``."""
+    out, last = list(labels), None
+    for i, s in enumerate(out):
+        if s is None:
+            out[i] = last
+        else:
+            last = s
+    nxt = None
+    for i in range(len(out) - 1, -1, -1):
+        if out[i] is None:
+            out[i] = nxt
+        else:
+            nxt = out[i]
+    return [s if s is not None else fallback for s in out]
+
+
+def _weight(word):
+    """Spoken duration of a word; 1 ms floor so untimed words still count a little."""
+    if "start" in word and "end" in word:
+        return max(float(word["end"]) - float(word["start"]), 0.001)
+    return 0.001
+
+
+def _sentence_units(words):
+    """Index ranges [(i, j), ...] of the sentences in ``words``."""
+    units, begin = [], 0
+    for i, w in enumerate(words):
+        if _SENT_END.search(w.get("word", "").strip()):
+            units.append((begin, i + 1))
+            begin = i + 1
+    if begin < len(words):
+        units.append((begin, len(words)))
+    return units
+
+
+def _dominant(words, speakers, lo, hi):
+    totals = {}
+    for k in range(lo, hi):
+        totals[speakers[k]] = totals.get(speakers[k], 0.0) + _weight(words[k])
+    return max(totals.items(), key=lambda kv: kv[1])[0]
+
+
+def split_segments_by_speaker(segments, snap_to_sentences=True, joiner=" ", stats=None):
+    """Re-cuts segments wherever the WORD-level speaker changes.
+
+    Args:
+        segments: WhisperX segments after ``assign_word_speakers``.
+        snap_to_sentences: Give each sentence to its dominant speaker (duration weighted)
+            instead of cutting at every word-label change. Removes boundary jitter
+            ("I am well, | thank you.") but absorbs a real mid-sentence interruption.
+        joiner: Rebuilds text from words; use "" for languages written without spaces.
+        stats: Optional dict that receives diagnostic counters.
+
+    Segments without words, or without any word-level speaker, pass through unchanged.
+    """
+    out = []
+    for seg in segments:
+        words = seg.get("words") or []
+        if not words or not any(w.get("speaker") for w in words):
+            out.append(seg)
+            continue
+        _bump(stats, "segments_with_words")
+
+        speakers = _fill_labels([w.get("speaker") for w in words], fallback=seg.get("speaker"))
+        if len(set(speakers)) > 1:
+            _bump(stats, "mixed_segments")
+        before = list(speakers)
+        if snap_to_sentences:
+            for lo, hi in _sentence_units(words):
+                speakers[lo:hi] = [_dominant(words, speakers, lo, hi)] * (hi - lo)
+        else:  # light smoothing: A B A with a one-word B -> A A A
+            for k in range(1, len(speakers) - 1):
+                if speakers[k - 1] == speakers[k + 1] != speakers[k]:
+                    speakers[k] = speakers[k - 1]
+        _bump(stats, "relabeled_words", sum(1 for a, b in zip(before, speakers) if a != b))
+
+        pieces, begin = [], 0
+        for k in range(1, len(words) + 1):
+            if k == len(words) or speakers[k] != speakers[begin]:
+                chunk = [dict(w, speaker=speakers[begin]) for w in words[begin:k]]
+                timed = [w for w in chunk if "start" in w and "end" in w]
+                pieces.append({
+                    **{key: val for key, val in seg.items() if key != "words"},
+                    "speaker": speakers[begin],
+                    "text": joiner.join(w.get("word", "") for w in chunk).strip(),
+                    "start": timed[0]["start"] if timed else seg.get("start", 0),
+                    "end": timed[-1]["end"] if timed else seg.get("end", 0),
+                    "words": chunk,
+                })
+                begin = k
+        if len(pieces) > 1:
+            _bump(stats, "split_segments")
+        out.extend(pieces)
+    return out
+
+
+def split_unaligned_segments(segments, turns, stats=None):
+    """Cuts segments that have NO word timestamps (aligner failed/skipped) at sentence ends.
+
+    The segment's time span is spread over its sentences in proportion to their length,
+    and each sentence gets the diarization speaker that overlaps its estimated span most.
+    Timings are estimates. Over-splitting is harmless: neighbouring pieces with the same
+    speaker are merged again by ``merge_consecutive_speaker_segments``.
+
+    Args:
+        turns: ``[{'start', 'end', 'speaker'}, ...]`` from the diarizer; without them
+            nothing can be estimated and segments pass through unchanged.
+    """
+    if not turns:
+        return segments
+    out = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if seg.get("words") or not text or seg.get("start") is None or seg.get("end") is None:
+            out.append(seg)
+            continue
+        sentences = _SENT_RE.findall(text)
+        s0, s1 = float(seg["start"]), float(seg["end"])
+        nearby = [t for t in turns if t["end"] > s0 and t["start"] < s1]
+        if len(sentences) < 2 or s1 <= s0 or not nearby:
+            out.append(seg)
+            continue
+
+        total = sum(len(x) + 1 for x in sentences)
+        spans, cursor = [], s0
+        for x in sentences:
+            width = (s1 - s0) * (len(x) + 1) / total
+            spans.append((cursor, cursor + width))
+            cursor += width
+
+        labels = []
+        for a, b in spans:
+            overlap = {}
+            for t in nearby:
+                o = min(b, t["end"]) - max(a, t["start"])
+                if o > 0:
+                    overlap[t["speaker"]] = overlap.get(t["speaker"], 0.0) + o
+            labels.append(max(overlap.items(), key=lambda kv: kv[1])[0] if overlap else None)
+        labels = _fill_labels(labels, fallback=seg.get("speaker"))
+
+        groups, begin = [], 0
+        for k in range(1, len(sentences) + 1):
+            if k == len(sentences) or labels[k] != labels[begin]:
+                groups.append((begin, k))
+                begin = k
+        if len(groups) == 1:
+            out.append(seg)
+            continue
+        _bump(stats, "estimated_splits")
+        for lo, hi in groups:
+            out.append({**seg, "speaker": labels[lo], "text": " ".join(sentences[lo:hi]),
+                        "start": spans[lo][0], "end": spans[hi - 1][1], "words": []})
+    return out
+
+
+def resolve_missing_speakers(segments, default="SPEAKER_00", stats=None):
+    """Gives every segment a speaker label so no line is ever written as ``Unknown:``.
+
+    A segment without a label takes the label of the nearest labelled segment in time
+    (the previous one on ties); ``default`` is used only if nothing is labelled at all.
+    """
+    def missing(seg):
+        return str(seg.get("speaker") or "").strip().lower() in ("", "unknown", "none")
+
+    if not any(missing(s) for s in segments):
+        return segments
+    n = len(segments)
+    prev_known, last = [None] * n, None
+    for i, seg in enumerate(segments):
+        prev_known[i] = last
+        if not missing(seg):
+            last = i
+    next_known, nxt = [None] * n, None
+    for i in range(n - 1, -1, -1):
+        next_known[i] = nxt
+        if not missing(segments[i]):
+            nxt = i
+
+    out = []
+    for i, seg in enumerate(segments):
+        if not missing(seg):
+            out.append(seg)
+            continue
+        p, q = prev_known[i], next_known[i]
+        if p is None and q is None:
+            chosen = default
+        elif q is None:
+            chosen = segments[p]["speaker"]
+        elif p is None:
+            chosen = segments[q]["speaker"]
+        else:
+            gap_prev = seg.get("start", 0) - segments[p].get("end", 0)
+            gap_next = segments[q].get("start", 0) - seg.get("end", 0)
+            chosen = segments[p]["speaker"] if gap_prev <= gap_next else segments[q]["speaker"]
+        _bump(stats, "unlabeled_segments")
+        out.append(dict(seg, speaker=chosen))
+    return out
+
+
+def rebuild_speaker_turns(segments, turns=None, snap_to_sentences=True, joiner=" ",
+                          use_word_labels=True):
+    """Word-level split -> estimated split for unaligned segments -> fill missing speakers.
+
+    Call between ``assign_word_speakers`` and ``merge_consecutive_speaker_segments``.
+    Pass ``use_word_labels=False`` (and no turns) when diarization failed and the segment
+    labels are a fallback guess: word labels may be partial and must not be trusted.
+
+    Returns:
+        ``(segments, stats)``; ``stats`` holds counters only (see ``format_speaker_stats``).
+    """
+    stats = {k: 0 for k in _SPEAKER_STAT_KEYS}
+    stats["segments_in"] = len(segments)
+    stats["unaligned_segments"] = sum(
+        1 for s in segments if not s.get("words") and (s.get("text") or "").strip())
+    out = (split_segments_by_speaker(segments, snap_to_sentences, joiner, stats)
+           if use_word_labels else list(segments))
+    out = split_unaligned_segments(out, turns or [], stats)
+    out = resolve_missing_speakers(out, stats=stats)
+    stats["segments_out"] = len(out)
+    return out, stats
+
+
+def merge_speaker_stats(total, stats):
+    """Adds ``stats`` into ``total`` (a dict, possibly empty) and returns it."""
+    total = dict(total or {})
+    for key, val in (stats or {}).items():
+        total[key] = total.get(key, 0) + val
+    return total
+
+
+def format_speaker_stats(stats):
+    """One log line, e.g. '412 segments | 37 (9.0%) held several speakers and were cut | ...'."""
+    n = stats.get("segments_in", 0)
+    cut = stats.get("split_segments", 0)
+    share = f" ({100.0 * cut / n:.1f}%)" if n else ""
+    return (f"Speaker turns: {n} segments | {stats.get('mixed_segments', 0)} had mixed word labels, "
+            f"{cut}{share} cut into separate turns | {stats.get('relabeled_words', 0)} words relabeled "
+            f"by sentence snapping | {stats.get('unaligned_segments', 0)} without word timestamps "
+            f"({stats.get('estimated_splits', 0)} split by estimate) | "
+            f"{stats.get('unlabeled_segments', 0)} without speaker (resolved from neighbours) | "
+            f"{stats.get('segments_out', 0)} segments out")
+
+
+def speaker_stats_warnings(stats):
+    """Machine-readable warning keys implied by the counters (see SPEAKER_WARNING_TEXT)."""
+    keys, n, un = [], stats.get("segments_in", 0), stats.get("unaligned_segments", 0)
+    if n and un >= n:
+        keys.append("alignment_failed")
+    elif un:
+        keys.append("segments_unaligned")
+    if stats.get("estimated_splits"):
+        keys.append("speaker_turns_estimated")
+    return keys
+# --- END speaker-turn rebuilding ---
+
+
 # =============================================================================
 # SECTION 2: AUDIO OFFSET MODIFICATION FUNCTIONS (NEW)
 # =============================================================================
@@ -881,7 +1256,8 @@ def process_videos(file_list=None):
         
     return processed_count
 
-def process_audios(enable_diarization=True, lang_code=None, file_list=None, args=None):
+def process_audios(enable_diarization=True, lang_code=None, file_list=None, args=None,
+                   min_speakers=None, max_speakers=None, num_speakers=None):
     """Process audio files: transcribe and optionally diarize."""
     file_start = time.time()
     force_language = lang_code
@@ -898,6 +1274,17 @@ def process_audios(enable_diarization=True, lang_code=None, file_list=None, args
     
     if not enable_diarization:
         logger.info("⚠️  Speaker diarization DISABLED. Using generic speaker labels.")
+
+    try:        # explicit arguments win over attributes of ``args``; unset values use the defaults
+        speaker_kwargs = resolve_speaker_bounds(
+            min_speakers if min_speakers is not None else getattr(args, 'min_speakers', None),
+            max_speakers if max_speakers is not None else getattr(args, 'max_speakers', None),
+            num_speakers if num_speakers is not None else getattr(args, 'num_speakers', None))
+    except ValueError as e:
+        logger.error(f"Invalid speaker bounds: {e}")
+        return
+    if enable_diarization:
+        logger.info(f"Speaker count bounds: {speaker_kwargs}")
 
     try:
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -940,6 +1327,7 @@ def process_audios(enable_diarization=True, lang_code=None, file_list=None, args
 
     logger.info(f"Found {len(files_to_process)} files to process. Starting stream...")
 
+    run_speaker_stats = {}      # diagnostics summed over all files (counts only)
     for idx, input_file in enumerate(files_to_process, 1):
         if not input_file.exists():
             logger.error(f"Requested file '{input_file.name}' not found at {input_file}. Skipping.")
@@ -1013,21 +1401,18 @@ def process_audios(enable_diarization=True, lang_code=None, file_list=None, args
                 except Exception as e:
                     logger.warning(f"Alignment failed: {e}")
 
+            segments_list = []          # diarization turns; stays empty without diarization
+            diarized = False            # True only once word speakers were really assigned
             if enable_diarization and diarize_model:
                 try:
-                    diarize_output = diarize_model(str(actual_audio_path))
-                    speaker_diarization = diarize_output.speaker_diarization
-                    
-                    segments_list = []
-                    for turn, _, speaker in speaker_diarization.itertracks(yield_label=True):
-                        duration = turn.end - turn.start
-                        if duration < 0.5: continue
-                        segments_list.append({'start': turn.start, 'end': turn.end, 'speaker': speaker})
+                    diarize_output = diarize_model(str(actual_audio_path), **speaker_kwargs)
+                    segments_list = diarization_turns(diarize_output)
                     
                     if segments_list:
                         import pandas as pd
                         diarize_df = pd.DataFrame(segments_list)
-                        result = whisperx.assign_word_speakers(diarize_df, result)
+                        result = whisperx.assign_word_speakers(diarize_df, result, fill_nearest=True)
+                        diarized = True
                     else:
                         logger.warning(f"   No valid speakers found. Using fallback.")
                         for i, seg in enumerate(result["segments"]):
@@ -1040,8 +1425,18 @@ def process_audios(enable_diarization=True, lang_code=None, file_list=None, args
                 for i, seg in enumerate(result["segments"]):
                     seg["speaker"] = f"SPEAKER_{i%2:02d}"
 
+            # Cut segments at speaker changes BEFORE merging, otherwise A-B-A inside one
+            # Whisper segment collapses into a single speaker's block.
+            result["segments"], speaker_stats = rebuild_speaker_turns(
+                result["segments"], turns=segments_list if diarized else [],
+                use_word_labels=diarized)
+            logger.info("   " + format_speaker_stats(speaker_stats))
+            for key in speaker_stats_warnings(speaker_stats):
+                logger.warning("   " + SPEAKER_WARNING_TEXT[key])
+            run_speaker_stats = merge_speaker_stats(run_speaker_stats, speaker_stats)
+
             result["segments"] = merge_consecutive_speaker_segments(
-                result["segments"], 
+                result["segments"],
                 max_gap_seconds=SEGMENT_MERGE_THRESHOLD
             )
             
@@ -1072,6 +1467,8 @@ def process_audios(enable_diarization=True, lang_code=None, file_list=None, args
             time.sleep(0.1)
     
     # AFTER the loop completes:
+    if run_speaker_stats:
+        logger.info("Speaker-turn summary (all files): " + format_speaker_stats(run_speaker_stats))
     cleanup_gpu_resources()
     logger.info("Stream processing finished.")
     return len(files_to_process)
@@ -1127,6 +1524,7 @@ class TranscriptionResult:
     error_code: Optional[str] = None
     error: Optional[str] = None
     warnings: List[str] = field(default_factory=list)
+    diagnostics: Dict[str, Any] = field(default_factory=dict)   # counters only, never transcript text
 
 
 def normalize_model_name(name=None):
@@ -1224,8 +1622,9 @@ def _ensure_models(model_name=None, explicit=False):
                             pipeline.to(torch.device(device))
                         else:
                             logger.warning("⚠️  Diarization Pipeline loaded on CPU (will be slower).")
-                        pipeline.min_duration_on = 3.0
-                        pipeline.min_duration_off = 4.0
+                        # pipeline.min_duration_on/off used to be set to 3.0/4.0 here. pyannote does
+                        # not read those attributes (the real knob is pipeline.segmentation.
+                        # min_duration_off), and if it did, every turn under 3 s would be deleted.
                     _loaded_diarize_model = pipeline
                 except Exception as e:
                     logger.error(f"Failed to load Diarization Pipeline: {e}")
@@ -1252,7 +1651,8 @@ def _fail(code, message):
     return TranscriptionResult(ok=False, error_code=code, error=message)
 
 
-def transcribe_audio_result(audio_path, language=None, whisper_model_name=None, max_duration=None):
+def transcribe_audio_result(audio_path, language=None, whisper_model_name=None, max_duration=None,
+                            min_speakers=None, max_speakers=None, num_speakers=None):
     """Transcribes one file and returns a :class:`TranscriptionResult` (never raises
     for expected failures).
 
@@ -1261,10 +1661,13 @@ def transcribe_audio_result(audio_path, language=None, whisper_model_name=None, 
         language: ``None``/``'auto'`` or a code such as ``'DE'``/``'de'``.
         whisper_model_name: Model key (``'tiny'``..``'large'``, ``'large-turbo'``) or None.
         max_duration: Override of ``ATA_MAX_AUDIO_SECONDS`` (0 disables).
+        min_speakers / max_speakers: Range the diarizer may choose the speaker count from
+            (defaults: ``ATA_MIN_SPEAKERS`` / ``ATA_MAX_SPEAKERS``).
+        num_speakers: Exact speaker count if known; cannot be combined with min/max.
 
     Returns:
         ``TranscriptionResult``. ``error_code`` is one of ``invalid_language``,
-        ``invalid_model``, ``unreadable_media``, ``unsupported_format``,
+        ``invalid_model``, ``invalid_speaker_bounds``, ``unreadable_media``, ``unsupported_format``,
         ``media_too_long``, ``model_unavailable``, ``model_load_failed``, ``busy``
         or ``transcription_error``.
     """
@@ -1276,6 +1679,10 @@ def transcribe_audio_result(audio_path, language=None, whisper_model_name=None, 
         model_name = normalize_model_name(whisper_model_name) if whisper_model_name else None
     except ValueError as e:
         return _fail('invalid_model', str(e))
+    try:
+        speaker_kwargs = resolve_speaker_bounds(min_speakers, max_speakers, num_speakers)
+    except ValueError as e:
+        return _fail('invalid_speaker_bounds', str(e))
 
     duration = None
     if probe_media is not None:                     # reject hostile/oversized media early
@@ -1306,17 +1713,17 @@ def transcribe_audio_result(audio_path, language=None, whisper_model_name=None, 
         except Exception as e:
             logger.warning(f"Alignment failed: {e}")
 
+        segments_list = []              # diarization turns; stays empty without diarization
+        diarized = False                # True only once word speakers were really assigned
         if diarize_model:
             try:
                 diarization_audio = {'waveform': torch.from_numpy(audio).unsqueeze(0), 'sample_rate': 16000}
-                diarize_output = diarize_model(diarization_audio, min_speakers=2, max_speakers=10)
-                segments_list = [
-                    {'start': turn.start, 'end': turn.end, 'speaker': speaker}
-                    for turn, _, speaker in diarize_output.speaker_diarization.itertracks(yield_label=True)
-                    if turn.end - turn.start >= 0.5]
+                diarize_output = diarize_model(diarization_audio, **speaker_kwargs)
+                segments_list = diarization_turns(diarize_output)
                 if segments_list:
                     import pandas as pd
-                    result = whisperx.assign_word_speakers(pd.DataFrame(segments_list), result)
+                    result = whisperx.assign_word_speakers(pd.DataFrame(segments_list), result, fill_nearest=True)
+                    diarized = True
                     logger.info(f"✅ Diarization complete: {len(segments_list)} speaker segments assigned")
                 else:
                     logger.warning("No valid speakers found. Using fallback assignment.")
@@ -1331,17 +1738,24 @@ def transcribe_audio_result(audio_path, language=None, whisper_model_name=None, 
             for i, seg in enumerate(result["segments"]):
                 seg.setdefault("speaker", f"SPEAKER_{i % 2:02d}")
 
+        # Cut segments at speaker changes BEFORE merging (see process_audios).
+        segments, speaker_stats = rebuild_speaker_turns(
+            result["segments"], turns=segments_list if diarized else [], use_word_labels=diarized)
+        logger.info(format_speaker_stats(speaker_stats))
         segments = merge_consecutive_speaker_segments(
-            result["segments"], max_gap_seconds=globals().get('SEGMENT_MERGE_THRESHOLD', 2.0))
+            segments, max_gap_seconds=globals().get('SEGMENT_MERGE_THRESHOLD', 2.0))
         lines = [f"{seg.get('speaker', 'SPEAKER_00')}: {seg.get('text', '').strip()}"
                  for seg in segments if seg.get('text', '').strip()]
         warnings = [] if lines else ['no_speech_detected']   # empty text is valid, not an error
+        for key in speaker_stats_warnings(speaker_stats):
+            warnings.append(key)
+            logger.warning(SPEAKER_WARNING_TEXT[key])
         segments = convert_numpy(segments)
         if duration is None and segments:
             duration = float(segments[-1].get('end') or 0.0)
         logger.info(f"Transcription complete: {len(lines)} segment(s)")
         return TranscriptionResult(True, "\n".join(lines), segments, detected_language, duration,
-                                   warnings=warnings)
+                                   warnings=warnings, diagnostics={"speaker_turns": speaker_stats})
     except TranscriptionError as e:
         return _fail(e.code, e.message)
     except Exception:
@@ -1383,47 +1797,33 @@ def get_nlp_pipeline(lang_code=None):
     return _nlp_multilingual
 
 def split_dialogue_into_sentences(text, nlp_pipeline=None):
-    """Splits dialogue text into sentences (each a list of tokens)."""
+    """Splits dialogue text into sentences (each a list of tokens).
+
+    Line parsing is done by :func:`parse_transcript_lines`, which keeps every line:
+    labels other than SPEAKER_<digits> are accepted and unlabelled lines continue the
+    previous speaker's turn instead of being dropped.
+    """
     if nlp_pipeline is None:
         nlp_pipeline = get_nlp_pipeline()
-    
+
     sentences_with_speakers = []
-    
+
     if nlp_pipeline is None:
         logger.warning("SpaCy not available. Using naive sentence splitting.")
-        lines = text.strip().split('\n')
-        for line in lines:
-            match = re.match(r"^(SPEAKER_\d+)\s*:\s*(.*)", line.strip())
-            if match:
-                speaker = match.group(1)
-                content = match.group(2)
-                raw_sents = re.split(r'(?<=[.!?])\s+', content)
-                for sent in raw_sents:
-                    tokens = sent.split()
-                    if tokens:
-                        sentences_with_speakers.append((speaker, tokens))
+        for speaker, content in parse_transcript_lines(text):
+            for sent in re.split(r'(?<=[.!?])\s+', content):
+                tokens = sent.split()
+                if tokens:
+                    sentences_with_speakers.append((speaker, tokens))
         return sentences_with_speakers
 
-    lines = text.strip().split('\n')
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        match = re.match(r"^(SPEAKER_\d+)\s*:\s*(.*)", line)
-        if not match:
-            continue
-        
-        speaker = match.group(1)
-        content = match.group(2)
-        if not content:
-            continue
-        
+    for speaker, content in parse_transcript_lines(text):
         doc = nlp_pipeline(content)
         for sent in doc.sents:
             tokens = [tok.text for tok in sent if not tok.is_space]
             if tokens:
                 sentences_with_speakers.append((speaker, tokens))
-                
+
     return sentences_with_speakers
 
 def merge_adjacent_tags(text):
@@ -2039,7 +2439,7 @@ def normalize_punctuation(text) -> str:
     normalized_lines = []
 
     for line in lines:
-        match = re.match(r'^(SPEAKER_\d+):\s*(.*)$', line)
+        match = re.match(r'^(SPEAKER_\w+):\s*(.*)$', line)
         if not match:
             normalized_lines.append(line)
             continue
@@ -2439,6 +2839,8 @@ Examples:
   python process.py --llm-only               # Skip BERT and process existing anonymized files with LLM only
   python process.py --adversarial            # Enable dual-agent adversarial anonymization (3 iterations)
   python process.py --lang DE                # Force German language
+  python process.py --min-speakers 2 --max-speakers 4   # Speaker count range for this run
+  python process.py --num-speakers 2         # Exact speaker count, if known
   python process.py --include-tags PERSON ORG LOC_CITY   # Select specific tags to anonymize
   python process.py --exclude-tags PROFESSION QUANTITY   # Exclude specific tags from anonymization
         """
@@ -2481,6 +2883,14 @@ Examples:
     parser.add_argument('--merge-threshold', type=float, default=SEGMENT_MERGE_THRESHOLD,
                     help=f"Maximum gap in seconds between segments to merge (default: {SEGMENT_MERGE_THRESHOLD}). "
                          "Set to 0 for immediate consecutive merge only.")
+    parser.add_argument('--min-speakers', type=int, default=None,
+                        help=f"Lowest speaker count the diarizer may choose (default {DEFAULT_MIN_SPEAKERS}, "
+                             "env ATA_MIN_SPEAKERS). Use 1 for monologues.")
+    parser.add_argument('--max-speakers', type=int, default=None,
+                        help=f"Highest speaker count the diarizer may choose (default {DEFAULT_MAX_SPEAKERS}, "
+                             "env ATA_MAX_SPEAKERS).")
+    parser.add_argument('--num-speakers', type=int, default=None,
+                        help="Exact speaker count, if known. Cannot be combined with --min/--max-speakers.")
     parser.add_argument('--audio-edit', type=str, default=None,
                         help='[not implemented yet] Apply audio offset modifications based on JSON config file')
     parser.add_argument('--enable-surrogates', action='store_true',
@@ -2511,6 +2921,10 @@ Examples:
                         help='Keep the original words in the redactions JSON (not recommended).')
 
     args = parser.parse_args()
+    try:
+        resolve_speaker_bounds(args.min_speakers, args.max_speakers, args.num_speakers)
+    except ValueError as e:
+        parser.error(str(e))
     
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -2553,6 +2967,9 @@ Examples:
     logger.info(f"  Transcription & Diarization:       {'✅ ENABLED' if run_transcription else '❌ DISABLED'}")
     if run_transcription:
         logger.info(f"    └─ Speaker Diarization:        {'✅ ENABLED' if run_diarization else '❌ DISABLED'}")
+        if run_diarization:
+            logger.info(f"    └─ Speaker count bounds:       "
+                        f"{resolve_speaker_bounds(args.min_speakers, args.max_speakers, args.num_speakers)}")
     logger.info(f"  Segment Merge Threshold:         {SEGMENT_MERGE_THRESHOLD}s" if args.merge_threshold == SEGMENT_MERGE_THRESHOLD else f"  Segment Merge Threshold:         {args.merge_threshold}s")
     if args.audio_edit:
         logger.info(f"  Audio Edit Config:             {args.audio_edit}")
@@ -2583,7 +3000,10 @@ Examples:
         process_audios(
             enable_diarization=run_diarization, 
             lang_code=args.lang,
-            file_list=input_file_list if input_file_list else None
+            file_list=input_file_list if input_file_list else None,
+            min_speakers=args.min_speakers,
+            max_speakers=args.max_speakers,
+            num_speakers=args.num_speakers
         )
     
     include_tags = args.include_tags
