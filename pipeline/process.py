@@ -911,8 +911,24 @@ def rebuild_speaker_turns(segments, turns=None, snap_to_sentences=True, joiner="
            if use_word_labels else list(segments))
     out = split_unaligned_segments(out, turns or [], stats)
     out = resolve_missing_speakers(out, stats=stats)
+    out = number_speakers_from_one(out)
     stats["segments_out"] = len(out)
     return out, stats
+
+
+def number_speakers_from_one(segments):
+    """Relabel SPEAKER_00, SPEAKER_01, ... as SPEAKER_01, SPEAKER_02, ... (segments and words)
+    so that transcripts count speakers from 1."""
+    def bump(label):
+        m = re.fullmatch(r"SPEAKER_(\d+)", label) if isinstance(label, str) else None
+        return f"SPEAKER_{int(m.group(1)) + 1:02d}" if m else label
+    for seg in segments:
+        if "speaker" in seg:
+            seg["speaker"] = bump(seg["speaker"])
+        for word in seg.get("words") or []:
+            if "speaker" in word:
+                word["speaker"] = bump(word["speaker"])
+    return segments
 
 
 def merge_speaker_stats(total, stats):

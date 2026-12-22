@@ -686,12 +686,18 @@
             }
         }
 
+        // Survey: show once per browser, 10 minutes after the demo was opened.
+        const SURVEY_DELAY_MS = 10 * 60 * 1000;
         function scheduleSurveyModal() {
-            if (surveyTimer) clearTimeout(surveyTimer);
+            let alreadyShown = false;
+            try { alreadyShown = localStorage.getItem('ataSurveyShown') === '1'; } catch (e) {}
+            if (alreadyShown || surveyTimer) return;
             surveyTimer = setTimeout(() => {
                 showSurveyModal();
-            }, 20000);
+                try { localStorage.setItem('ataSurveyShown', '1'); } catch (e) {}
+            }, SURVEY_DELAY_MS);
         }
+        scheduleSurveyModal();
 
         if (modalCloseBtn) modalCloseBtn.addEventListener('click', hideSurveyModal);
         if (modalDismissLink) modalDismissLink.addEventListener('click', hideSurveyModal);
@@ -1109,8 +1115,6 @@ return Array.from(piiTagGrid.querySelectorAll('input[type="checkbox"]:checked'))
                     // Show entity count
                     updateStatus(`Anonymization successful! ${result.entity_count || 0} entities detected`, false);
                     
-                    // Schedule survey popup
-                    scheduleSurveyModal();
 
                     /* CORRECTION 3 (continued): the previous code used Node.js APIs
                        (Path.basename / Path.extname) that do not exist in browsers and
