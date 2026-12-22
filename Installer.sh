@@ -705,6 +705,57 @@ from huggingface_hub import snapshot_download
 snapshot_download('DFKI-SLT/multilingual_DialogPII_NER', local_dir='${PII_TARGET}')
 " 2>/dev/null || log_warn "PII model download failed"
     fi
+
+    # mmBERT base config: the PII model only needs the architecture (config.json);
+    # all weights come from multilingual_DialogPII_NER/pytorch_model.bin.
+    MMBERT_TARGET="$CURRENT_DIR/pipeline/model/jhu-clsp/mmBERT-base"
+    if [ ! -f "$MMBERT_TARGET/config.json" ]; then
+        log_info "Downloading mmBERT base config..."
+        python -c "
+from huggingface_hub import hf_hub_download
+hf_hub_download('jhu-clsp/mmBERT-base', 'config.json', local_dir='${MMBERT_TARGET}')
+" 2>/dev/null || log_warn "mmBERT config download failed"
+    fi
+
+    # Piper TTS voices (not stored in the repo; see each voice's MODEL_CARD for its licence)
+    VOICE_DIR="$CURRENT_DIR/pipeline/tts/voices"
+    mkdir -p "$VOICE_DIR"
+    log_info "Checking Piper TTS voices..."
+    python - "$VOICE_DIR" << 'PYEOF' || log_warn "Some Piper voices could not be downloaded (TTS may be limited)"
+import sys, shutil, tempfile
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+voice_dir = Path(sys.argv[1])
+# Keep in sync with SPEAKER_VOICE_MAP in pipeline/tts/tts_engine.py
+voices = {
+    "en_US-amy-medium":    "en/en_US/amy/medium",
+    "en_US-lessac-medium": "en/en_US/lessac/medium",
+    "en_US-kusal-medium":  "en/en_US/kusal/medium",
+    "en_US-ryan-medium":   "en/en_US/ryan/medium",
+    "en_US-joe-medium":    "en/en_US/joe/medium",
+    "en_US-libritts-high": "en/en_US/libritts/high",
+    # German voices (used when the transcript language is DE)
+    "de_DE-thorsten-medium": "de/de_DE/thorsten/medium",
+    "de_DE-kerstin-medium":  "de/de_DE/kerstin/medium",
+    "de_DE-ramona-low":      "de/de_DE/ramona/low",
+    "de_DE-karlsson-low":    "de/de_DE/karlsson/low",
+}
+failed = 0
+tmp = tempfile.mkdtemp()
+for name, folder in voices.items():
+    for ext in (".onnx", ".onnx.json"):
+        if (voice_dir / (name + ext)).exists():
+            continue
+        try:
+            src = hf_hub_download("rhasspy/piper-voices", f"{folder}/{name}{ext}", local_dir=tmp)
+            shutil.copy(src, voice_dir / (name + ext))
+        except Exception as e:
+            print(f"  failed: {name}{ext}: {e}", file=sys.stderr)
+            failed += 1
+shutil.rmtree(tmp, ignore_errors=True)
+print(f"  Piper voices in {voice_dir}: {len(list(voice_dir.glob('*.onnx')))}")
+sys.exit(1 if failed else 0)
+PYEOF
 fi
 
 # ============================================================================

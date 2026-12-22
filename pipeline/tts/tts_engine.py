@@ -35,15 +35,26 @@ SPEAKER_VOICE_MAP = {
     'DEFAULT': 'en_US-amy-medium'
 }
 
-def _load_available_voices():
-    """Load list of available voice files."""
+def _load_available_voices(language: str = None):
+    """Load list of available voice files, optionally only those for a language
+    (e.g. 'DE' -> voices named de_DE-...)."""
     voices = []
     if PIPER_VOICE_DIR.exists():
         for voice_file in PIPER_VOICE_DIR.glob("*.onnx"):
             voice_name = voice_file.stem
             if voice_name != 'VOICE_MAPPING':
                 voices.append(voice_name)
-    return voices
+    voices.sort()
+    if language is None:
+        return voices
+    lang = language.lower()[:2]
+    if lang in ('au', ''):          # 'auto' / unknown -> English as before
+        lang = 'en'
+    lang_voices = [v for v in voices if v.lower().startswith(lang + '_')]
+    if not lang_voices:
+        logger.warning(f"No Piper voice for language '{language}'; falling back to English.")
+        lang_voices = [v for v in voices if v.lower().startswith('en_')]
+    return lang_voices or voices
 
 _VOICE_CACHE = {}          # ← new: cache keyed by voice path
 
@@ -90,14 +101,14 @@ def extract_unique_speakers(word_offsets: list) -> tuple:
     speaker_list = sorted(list(speakers))
     return len(speaker_list), speaker_list
 
-def assign_randomized_voices(speaker_list: list) -> dict:
+def assign_randomized_voices(speaker_list: list, language: str = None) -> dict:
     """
     Assign random voices to speakers from available pool.
     
     Returns:
         dict: speaker_id -> voice_name mapping
     """
-    available_voices = _load_available_voices()
+    available_voices = _load_available_voices(language)
     
     if len(available_voices) < len(speaker_list):
         logger.warning(f"Not enough voices available ({len(available_voices)}) for {len(speaker_list)} speakers. Using cycling fallback.")
@@ -244,8 +255,18 @@ def _generate_speech_piper_cli(text: str, voice_id: str) -> io.BytesIO | None:
         logger.error(f"Piper CLI error: {e}", exc_info=True)
         return None
 
+def _resample_int16(frames: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Linear resampling of mono 16-bit PCM."""
+    import numpy as np
+    x = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+    if len(x) == 0 or src_rate == dst_rate:
+        return frames
+    n_out = int(round(len(x) * dst_rate / src_rate))
+    y = np.interp(np.linspace(0, len(x) - 1, n_out), np.arange(len(x)), x)
+    return np.clip(y, -32768, 32767).astype(np.int16).tobytes()
+
 def generate_multi_speaker_tts(transcript_text: str, word_offsets: list = None, 
-                                audio_source_path: str = None) -> tuple:
+                                audio_source_path: str = None, language: str = None) -> tuple:
     """
     Generate multi-speaker TTS with randomized voice assignments.
     
@@ -274,36 +295,32 @@ def generate_multi_speaker_tts(transcript_text: str, word_offsets: list = None,
     logger.info(f"Detected {speaker_count} speakers: {speaker_list}")
     
     # Assign randomized voices
-    speaker_to_voice = assign_randomized_voices(speaker_list)
+    speaker_to_voice = assign_randomized_voices(speaker_list, language)
     
-    # Split transcript into speaker segments
-    lines = transcript_text.strip().split('\n')
-    segments_by_speaker = defaultdict(list)
-    
-    for line in lines:
-        import re
-        match = re.match(r'^(SPEAKER_\d+):\s*(.*)$', line.strip())
-        if match:
-            speaker = match.group(1)
-            text = match.group(2)
-            if text.strip():
-                segments_by_speaker[speaker].append(text.strip())
-    
-    # Merge consecutive same-speaker segments
+    # Split transcript into speaker turns in conversation order. Lines without a
+    # SPEAKER_xx: label continue the previous speaker's turn; consecutive lines of
+    # the same speaker are merged into one turn.
+    import re
     merged_segments = []
-    current_speaker = None
-    current_text = []
+    for line in transcript_text.strip().split('\n'):
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r'^(SPEAKER_\w+):\s*(.*)$', line)
+        if match:
+            speaker, text = match.group(1), match.group(2).strip()
+        elif merged_segments:
+            speaker, text = merged_segments[-1]['speaker'], line
+        else:
+            continue
+        if not text:
+            continue
+        if merged_segments and merged_segments[-1]['speaker'] == speaker:
+            merged_segments[-1]['text'] += ' ' + text
+        else:
+            voice_id = speaker_to_voice.get(speaker, SPEAKER_VOICE_MAP['DEFAULT'])
+            merged_segments.append({'speaker': speaker, 'voice': voice_id, 'text': text})
 
-    for speaker in sorted(segments_by_speaker.keys()):
-        voice_id = speaker_to_voice.get(speaker, SPEAKER_VOICE_MAP['DEFAULT'])
-        
-        for segment_text in segments_by_speaker[speaker]:
-            merged_segments.append({
-                'speaker': speaker,
-                'voice': voice_id,
-                'text': segment_text
-            })
-    
     if not merged_segments and transcript_text.strip():
         fallback_text = re.sub(r'\[([A-Z_][A-Z0-9_]*)\]', r'\1', transcript_text)
         merged_segments.append({
@@ -319,6 +336,11 @@ def generate_multi_speaker_tts(transcript_text: str, word_offsets: list = None,
     base_name = Path(audio_source_path).stem if audio_source_path else 'multi_speaker_tts'
     final_output = Path(TTS_DIR) / f"{base_name}_final.wav"
     
+    if not _load_available_voices():
+        logger.error(f"No Piper voices (*.onnx) found in {PIPER_VOICE_DIR}. "
+                     "Run ./Installer.sh to download them.")
+        return None, speaker_to_voice
+
     # Create merged WAV
     merged_buffer = io.BytesIO()
     sample_rate = None
@@ -342,11 +364,12 @@ def generate_multi_speaker_tts(transcript_text: str, word_offsets: list = None,
                         wav.setnchannels(channels)
                         wav.setsampwidth(sample_width)
                         wav.setframerate(sample_rate)
-                    elif src_wav.getframerate() != sample_rate:
-                        logger.warning("Skipping segment with mismatched rate %d != %d",
-                                       src_wav.getframerate(), sample_rate)
-                        continue
-                    wav.writeframes(src_wav.readframes(src_wav.getnframes()))
+                    frames = src_wav.readframes(src_wav.getnframes())
+                    if src_wav.getframerate() != sample_rate:
+                        # Voices differ in sample rate (e.g. 16 kHz "low" vs 22.05 kHz
+                        # "medium"): resample instead of dropping this speaker's turn.
+                        frames = _resample_int16(frames, src_wav.getframerate(), sample_rate)
+                    wav.writeframes(frames)
                 
                 # Add small pause between segments (100ms)
                 silence = b'\x00' * (sample_rate * sample_width * channels // 10)

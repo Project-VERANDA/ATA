@@ -941,7 +941,8 @@ def generate_speech_api():
         output_path, voice_mapping = generate_multi_speaker_tts(
             transcript_text=text,
             word_offsets=[],
-            audio_source_path=None
+            audio_source_path=None,
+            language=lang
         )
         
         # ✅ CRITICAL VERIFICATION
