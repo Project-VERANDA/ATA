@@ -99,3 +99,8 @@ secrets/*.crt
 
 # Jobs
 jobs/
+
+# Installer output: .env backups contain API keys; npm packages
+.env.*
+!.env.example
+frontend/node_modules/
