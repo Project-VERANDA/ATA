@@ -2069,7 +2069,16 @@ class AnonymizationEngine:
                     self.num_labels = num_labels
                     self.id2label = id2label
                     self.label2id = label2id
-                    self.transformer = AutoModel.from_pretrained(base_model_name, local_files_only=True)
+                    # Only the base model's architecture (config.json) is needed:
+                    # all weights are replaced below by load_state_dict() from the
+                    # fine-tuned pytorch_model.bin. Try a local config first, then
+                    # fetch just config.json (a few KB) from the Hugging Face Hub.
+                    from transformers import AutoConfig
+                    try:
+                        base_cfg = AutoConfig.from_pretrained(base_model_name, local_files_only=True)
+                    except OSError:
+                        base_cfg = AutoConfig.from_pretrained(str(base_model_name))
+                    self.transformer = AutoModel.from_config(base_cfg)
                     hidden_size = self.transformer.config.hidden_size
                     self.classifier = nn.Linear(hidden_size, num_labels)
                     self.dropout = nn.Dropout(0.1)
