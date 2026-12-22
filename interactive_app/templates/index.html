@@ -1374,6 +1374,11 @@ return Array.from(piiTagGrid.querySelectorAll('input[type="checkbox"]:checked'))
                 editorPanel.scrollIntoView({ behavior: 'smooth' });
                 setEditorMode('select');
                 drawEditor();
+                // 3) Render a preview right away: the whole audio with beeps on every span,
+                //    so it can be played (and spans auditioned) before anything is edited.
+                wfRenderedSig = null;
+                if (wfSpans.length) await renderRedaction();
+                else editorStatus('No sensitive spans were found. Use ➕ Add Span to mark ranges to beep.', false);
             } catch (err) {
                 updateStatus('Editor failed: ' + err.message, true);
             } finally {
@@ -1669,15 +1674,24 @@ return Array.from(piiTagGrid.querySelectorAll('input[type="checkbox"]:checked'))
                 editorStatus('Select a span first (click it) to play that period.', true);
                 return;
             }
-            wfPlayingSpan = { start: wfSelected.start, end: wfSelected.end };
-            try {
-                audioPlayer.currentTime = wfPlayingSpan.start;
-                audioPlayer.play();
-                editorStatus('Playing ' + wfPlayingSpan.start.toFixed(2) + ' – ' +
-                    wfPlayingSpan.end.toFixed(2) + ' s …', false);
-            } catch (err) {
-                editorStatus('Playback failed: ' + err.message, true);
-            }
+            const span = { start: wfSelected.start, end: wfSelected.end };
+            (async () => {
+                try {
+                    // Spans were moved/resized/added since the last render -> update the preview.
+                    if (spansSignature() !== wfRenderedSig && !(await renderRedaction())) return;
+                    // Play a little context (0.5 s) around the span so the beep is easy to judge.
+                    const from = Math.max(0, span.start - 0.5);
+                    await waitForAudioMetadata();
+                    wfPlayingSpan = { start: from, end: span.end + 0.5 };
+                    audioPlayer.currentTime = from;
+                    await audioPlayer.play();
+                    editorStatus('Playing ' + from.toFixed(2) + ' – ' +
+                        wfPlayingSpan.end.toFixed(2) + ' s (beep at ' + span.start.toFixed(2) + ' – ' +
+                        span.end.toFixed(2) + ' s) …', false);
+                } catch (err) {
+                    editorStatus('Playback failed: ' + err.message, true);
+                }
+            })();
         });
         
         // Stop playback when the end of the auditioned span is reached.
@@ -1699,13 +1713,27 @@ return Array.from(piiTagGrid.querySelectorAll('input[type="checkbox"]:checked'))
             drawEditor();
         });
         
-        editorApplyBtn.addEventListener('click', async () => {
+        // Renders the whole audio with beeps on the current spans and loads it into the player.
+        let wfRenderedSig = null;         // spans the current preview was rendered with
+        function spansSignature() {
+            return wfSpans.filter(s => s.end - s.start >= MANUAL_MIN_SPAN_S)
+                .map(s => s.start.toFixed(3) + '-' + s.end.toFixed(3)).sort().join(',');
+        }
+        function waitForAudioMetadata() {
+            if (audioPlayer.readyState >= 1) return Promise.resolve();
+            return new Promise((resolve, reject) => {
+                audioPlayer.addEventListener('loadedmetadata', () => resolve(), { once: true });
+                audioPlayer.addEventListener('error', () => reject(new Error('audio could not be loaded')), { once: true });
+            });
+        }
+        async function renderRedaction() {
             const valid = wfSpans.filter(s => s.end - s.start >= MANUAL_MIN_SPAN_S);
             if (!valid.length) {
                 editorStatus('Add or extend at least one redaction span first.', true);
-                return;
+                return false;
             }
             editorApplyBtn.disabled = true;
+            editorStatus('Rendering audio with beeps …', false);
             try {
                 const resp = await fetch('/generate_org_audio', {
                     method: 'POST',
@@ -1721,14 +1749,19 @@ return Array.from(piiTagGrid.querySelectorAll('input[type="checkbox"]:checked'))
                 audioPlayer.src = data.audio_url;
                 audioPlayer.classList.remove('hidden');
                 audioPlayer.setAttribute('controls', '');
-                editorStatus('Applied ' + data.segments_applied + ' span(s). Preview above; download before the link expires (' +
+                wfRenderedSig = spansSignature();
+                editorStatus('Applied ' + data.segments_applied + ' span(s). Play the audio above to hear the beeps; ' +
+                    'after resizing a span, ▶ Play Selected updates the preview automatically. Download before the link expires (' +
                     data.expires_in + ' s).', false);
+                return true;
             } catch (err) {
                 editorStatus('Apply failed: ' + err.message, true);
+                return false;
             } finally {
                 editorApplyBtn.disabled = false;
             }
-        });
+        }
+        editorApplyBtn.addEventListener('click', () => { renderRedaction(); });
         
         bindEditor('editor-close', () => editorPanel.classList.add('hidden'));
         
