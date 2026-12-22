@@ -101,6 +101,9 @@ try:
         load_models, 
         call_llm_rewriter, 
         generate_paraphrase,
+        llm_available,
+        polish_surrogates_with_llm,
+        DEFAULT_CHAT_AI_MODEL,
         AVAILABLE_LLM_MODELS, 
         CHAT_AI_API_KEY, 
         CHAT_AI_ENDPOINT,
@@ -191,7 +194,7 @@ from pipeline.jobs import ID_RE, JobError, JobStore  # noqa: E402
 from pipeline.secure_store import (  # noqa: E402
     MasterKeyError, StorageError, ensure_free_space, ensure_private_dir, get_work_dir,
     load_master_key, work_path)
-from pipeline.surrogates import apply_surrogates  # noqa: E402
+from pipeline.surrogates import apply_surrogates, restore_originals  # noqa: E402
 
 
 def _env_flag(name, default=False):
@@ -747,12 +750,27 @@ def transcribe_recording():
                                      'recording.wav')
 
 
+@app.route('/llm_status', methods=['GET'])
+def llm_status():
+    """Tells the page whether LLM features (Rephrase, LLM polish) can be offered."""
+    from urllib.parse import urlparse
+    available = llm_available()
+    return jsonify({'available': available,
+                    'model': DEFAULT_CHAT_AI_MODEL if available else None,
+                    # shown in the consent popup so users see where text would be sent
+                    'endpoint_host': (urlparse(CHAT_AI_ENDPOINT or '').hostname or None) if available else None})
+
+
 @app.route('/surrogate_text', methods=['POST'])
 def surrogate_text():
     """Replaces ``[TAG]`` placeholders with realistic fake values.
 
     JSON body: ``text``, optional ``lang`` (``DE``/``de``/``auto``...), ``session_id`` or
-    ``job_id`` (enables the same fake for the same original), optional ``seed``.
+    ``job_id`` (enables the same fake for the same original), optional ``seed``, optional
+    ``llm_polish`` (let the configured LLM fix grammar around the fakes; it sees only the
+    text after substitution) and ``llm_trusted`` (the user confirmed they trust the LLM:
+    it also sees the original dialogue to keep dependent details consistent). Answers
+    that bring back a replaced original value are always rejected.
     Without a (still valid) session the text is still processed, just without
     cross-mention consistency (``warnings`` contains ``no_entity_map``).
     """
@@ -767,7 +785,20 @@ def surrogate_text():
     entry = JOB_STORE.recall(sid) if isinstance(sid, str) and ID_RE.fullmatch(sid) else None
     result = apply_surrogates(text, (entry or {}).get('entity_map'), lang=data.get('lang'), seed=seed)
     warnings = list(result.warnings) + ([] if entry else ['no_entity_map'])
-    return jsonify({'success': True, 'surrogated_text': result.text,
+    out_text, polished = result.text, False
+    if data.get('llm_polish') is True:
+        entity_map = (entry or {}).get('entity_map')
+        original = None
+        if data.get('llm_trusted') is True and entry and entry.get('placeholder_text'):
+            original = restore_originals(entry['placeholder_text'], entity_map)
+            if original is None:
+                warnings.append('llm_original_unavailable')
+        out_text, polish_warning = polish_surrogates_with_llm(
+            result.text, original=original, entity_map=entity_map)
+        polished = polish_warning is None
+        if polish_warning:
+            warnings.append(polish_warning)
+    return jsonify({'success': True, 'surrogated_text': out_text, 'llm_polished': polished,
                     'entities_replaced': result.replaced, 'surrogate_registry': result.registry,
                     'warnings': warnings, 'backend': result.backend})
 
@@ -1116,7 +1147,7 @@ def llm_rewrite_route():
             return jsonify({'error': 'No text provided'}), 400
         
         text = data['text']
-        model_key = data.get('model', 'medgemma')  # ← Use 'model' instead of 'lang'
+        model_key = data.get('model') or DEFAULT_CHAT_AI_MODEL   # CHAT_AI_MODEL in .env
         enabled = data.get('enabled', True)
 
         if not enabled:

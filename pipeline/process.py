@@ -474,6 +474,93 @@ LLM_REWRITE_SYSTEM_PROMPT = (
     "Return ONLY the anonymized text. No explanations, no reasoning, no commentary."
 )
 
+def llm_available():
+    """True when an LLM endpoint is configured (CHAT_AI_API_KEY in .env).
+
+    A local OpenAI-compatible server (Ollama, llama.cpp, vLLM) works as well: set
+    CHAT_AI_ENDPOINT (e.g. http://localhost:11434/v1), CHAT_AI_MODEL and any
+    non-empty CHAT_AI_API_KEY.
+    """
+    key = (CHAT_AI_API_KEY or '').strip()
+    return bool(key) and key != 'your_api_key_here'   # placeholder from .env.example
+
+
+SURROGATE_POLISH_PROMPT = (
+    "You are a careful copy editor. The dialogue below has been anonymized: names, places, "
+    "dates, ages and organisations were replaced by fictitious values. Some replacements do "
+    "not fit their sentence grammatically (wrong article, case, gender, preposition or "
+    "inflection).\n\n"
+    "Your task: make every sentence grammatical and natural in the dialogue's own language "
+    "by adjusting ONLY the words around the replacements.\n\n"
+    "STRICT RULES:\n"
+    "1. Do not change any name, place, date, time, age, number or organisation itself.\n"
+    "2. Do not add, remove, reorder or summarise content. Do not translate.\n"
+    "3. Keep every line, in the same order, with its 'SPEAKER_XX:' label unchanged.\n"
+    "4. If a sentence is already correct, copy it unchanged.\n"
+    "5. Output only the corrected dialogue, without comments."
+)
+
+
+TRUSTED_POLISH_PROMPT = (
+    "You are a careful copy editor for anonymized dialogues. You receive (A) the ORIGINAL "
+    "dialogue and (B) an ANONYMIZED version of it, in which names, places, dates, ages, "
+    "relatives and organisations were replaced by fictitious values.\n\n"
+    "Return a corrected version of (B):\n"
+    "1. Keep every fictitious value of (B). NEVER use a name, place, date, number or other "
+    "identifying detail from (A) that was replaced in (B).\n"
+    "2. Fix grammar around the replacements (articles, cases, gender, prepositions, "
+    "inflection, singular/plural).\n"
+    "3. Remove contradictions caused by the replacements: where a detail depends on a "
+    "replaced value (a holiday or 'two days before ...' that no longer fits a shifted date, a "
+    "first name that does not fit the gender of the relative), change that dependent detail so "
+    "the dialogue is consistent again, using a fitting, non-identifying alternative.\n"
+    "4. Otherwise do not add, remove or reorder content. Do not translate. Keep every line, in "
+    "the same order, with its 'SPEAKER_XX:' label unchanged.\n"
+    "5. Output only the corrected version of (B), starting with its first 'SPEAKER_' line, "
+    "without comments and without repeating (A)."
+)
+
+
+def polish_surrogates_with_llm(text, model_id=None, original=None, entity_map=None):
+    """Lets the LLM fix grammar around surrogate values.
+
+    The LLM only ever sees text whose sensitive values were already replaced by
+    fakes; originals are never sent. The result is accepted only if every speaker
+    line survives unchanged in number and order and the length stays similar.
+
+    With ``original`` (trusted mode) the LLM also receives the original dialogue. With
+    ``entity_map`` any answer that brings back a replaced original value is rejected.
+
+    Returns:
+        ``(text, warning)``: the polished text and ``None``, or the unchanged input
+        and a warning code (``llm_unavailable``, ``llm_polish_failed``,
+        ``llm_polish_rejected``, ``llm_polish_leaked_original``).
+    """
+    from pipeline.surrogates import leaked_originals
+    if not llm_available():
+        return text, "llm_unavailable"
+    if original:
+        # Trusted mode (the user confirmed they trust the configured LLM): the LLM also
+        # sees the original, so it can keep dependent details consistent.
+        prompt, message = TRUSTED_POLISH_PROMPT, "(A) ORIGINAL:\n%s\n\n(B) ANONYMIZED:\n%s" % (original, text)
+    else:
+        prompt, message = SURROGATE_POLISH_PROMPT, text
+    polished, status = call_llm_rewriter(message, model_id or DEFAULT_CHAT_AI_MODEL,
+                                         system_prompt=prompt)
+    if not polished:
+        return text, "llm_polish_failed"
+    if entity_map and leaked_originals(polished, text, entity_map):
+        logger.warning("LLM polish rejected: the answer contained original values (%s).",
+                       ", ".join(leaked_originals(polished, text, entity_map)))
+        return text, "llm_polish_leaked_original"
+    labels = lambda t: re.findall(r"^\s*(SPEAKER_\w+):", t, re.MULTILINE)
+    ratio = len(polished) / max(len(text), 1)
+    if labels(polished) != labels(text) or not 0.8 <= ratio <= 1.25:
+        logger.warning("LLM polish rejected (speaker lines changed or length ratio %.2f).", ratio)
+        return text, "llm_polish_rejected"
+    return polished, None
+
+
 AVAILABLE_LLM_MODELS = {
     'medgemma': 'medgemma',
     'medgemma27b': 'medgemma27b',
@@ -3103,6 +3190,8 @@ __all__ = [
     # LLM functions
     'call_llm_rewriter',
     'generate_paraphrase',
+    'llm_available',
+    'polish_surrogates_with_llm',
     'run_adversarial_anonymization',
     
     # TTS functions (from tts_engine)

@@ -98,17 +98,18 @@ class Pool(unittest.TestCase):
         code, day, date, age, email, rel = res.text.split(" ")
         self.assertRegex(code, r"^[A-Z]{2}-\d{4}$")
         self.assertIn(day, s.POOLS["EN"]["weekday"])
-        self.assertRegex(date, r"^\d{2}/\d{2}/\d{4}$")
-        self.assertTrue(18 <= int(age) <= 90)
+        self.assertRegex(date, r"^\d{2}\.\d{2}\.\d{4}$")      # original form is kept
+        self.assertNotEqual(date, "12.03.1980")
+        self.assertTrue(30 <= int(age) <= 64)                  # same age group as 34
         self.assertRegex(email, r"^[a-z.]+@example\.(com|org|net)$")
-        self.assertIn(rel, s.POOLS["EN"]["relation"])
+        self.assertIn(rel, s.RELATION_GROUPS["EN"]["f"])      # mother -> a female relative
 
     def test_german_pool_and_date_format(self):
         res = self.sub("[CITY] [DATETIME] [PROFESSION]", {"CITY": ["x"], "DATETIME": ["1.1.2000"],
                                                          "PROFESSION": ["y"]}, lang="de_DE")
         city, date, job = res.text.split(" ")
         self.assertIn(city, s.POOLS["DE"]["city"])
-        self.assertRegex(date, r"^\d{2}\.\d{2}\.\d{4}$")
+        self.assertRegex(date, r"^\d{1,2}\.\d{1,2}\.\d{4}$")
         self.assertIn(job, s.POOLS["DE"]["job"])
 
     def test_language_normalisation(self):
@@ -160,6 +161,82 @@ class FakerWiring(unittest.TestCase):
         s._FAKER_OVERRIDE = Constant
         self.assertNotEqual(s.apply_surrogates("[PERSON]", {"PERSON": ["Max"]}, seed=1).text, "Max")
 
+
+
+
+class DatesAgesOrgs(unittest.TestCase):
+    """Shape-preserving dates (one shift per document), ages and organisations."""
+
+    def eng(self, lang="DE", seed=11):
+        return s.SurrogateEngine(lang, seed=seed, backend="pool")
+
+    def test_dates_keep_form_and_interval(self):
+        from datetime import date, datetime
+        e = self.eng()
+        a, b = e._date("01.03.2020"), e._date("15.03.2020")
+        da, db = (datetime.strptime(x, "%d.%m.%Y").date() for x in (a, b))
+        self.assertEqual((db - da).days, 14)                   # interval preserved
+        self.assertNotEqual(a, "01.03.2020")
+        self.assertRegex(e._date("3.5."), r"^\d{1,2}\.\d{1,2}\.$")
+        self.assertRegex(e._date("2020-03-12"), r"^\d{4}-\d{2}-\d{2}$")
+
+    def test_written_dates_months_years_weekdays_times(self):
+        e = self.eng()
+        out = e._date("12. März 1980")
+        self.assertRegex(out, r"^\d{1,2}\. [A-ZÄÖÜ][a-zäöü]+ \d{4}$")
+        self.assertNotIn("März 1980", out)
+        self.assertTrue(e._date("im März").startswith("im "))
+        self.assertNotEqual(e._date("im März"), "im März")
+        self.assertNotEqual(e._date("seit 2010"), "seit 2010")
+        self.assertIn(e._date("letzten Dienstag").split()[1], s.POOLS["DE"]["weekday"])
+        self.assertRegex(e._date("um 14 Uhr"), r"^um \d{1,2} Uhr$")
+        en = self.eng("EN")
+        self.assertRegex(en._date("March 12th, 2020"), r"^[A-Z][a-z]+ \d{1,2}(st|nd|rd|th), \d{4}$")
+        self.assertRegex(en._date("3 pm"), r"^\d{1,2} (am|pm)$")
+
+    def test_text_without_date_information_is_kept(self):
+        e = self.eng()
+        self.assertEqual(e._date("gestern"), "gestern")
+        res = e.substitute("[DATETIME]", {"DATETIME": ["an Weihnachten"]})
+        self.assertEqual(res.text, "an Weihnachten")
+        self.assertIn("datetime_kept_unchanged:1", res.warnings)
+
+    def test_ages_stay_in_group_and_form(self):
+        e = self.eng()
+        for _ in range(20):
+            self.assertTrue(2 <= int(e._new_age(7)) <= 12)     # child stays child
+            self.assertTrue(65 <= int(e._new_age(80)) <= 89)   # senior stays senior
+        self.assertRegex(e._age("34 Jahre alt"), r"^\d+ Jahre alt$")
+        self.assertIn(e._age("sieben").lower(), s.NUM_WORDS["DE"].values())
+        out = e._age("Mitte vierzig")
+        self.assertTrue(out.startswith("Mitte ") and out != "Mitte vierzig")
+        self.assertRegex(self.eng("EN")._age("mid-forties"), r"^mid-(thirties|fifties)$")
+
+    def test_organisations_keep_their_kind(self):
+        e = self.eng()
+        self.assertTrue(e._org("Universitätsklinikum Hamburg-Eppendorf").startswith("Universitätsklinikum "))
+        self.assertTrue(e._org("Siemens AG").endswith(" AG"))
+        self.assertTrue(self.eng("EN")._org("Lincoln High School").endswith(" High School"))
+
+    def test_relatives_keep_gender_and_number(self):
+        e = self.eng()
+        g = s.RELATION_GROUPS["DE"]
+        for _ in range(10):
+            self.assertIn(e._relation("Frau"), g["f"])
+            out = e._relation("zwei Kinder")
+            self.assertTrue(out.startswith("zwei ") and out.split()[1] in g["pl"])
+        self.assertIn(e._relation("Schwiegermutter"), g["f"])          # compound word
+
+    def test_day_and_month_split_into_two_entities_shift_together(self):
+        text = "heute ist der [DATETIME]. [DATETIME]."
+        res = s.apply_surrogates(text, {"DATETIME": ["22", "Dezember"]}, lang="DE", seed=4,
+                                 backend="pool")
+        day, month = res.registry["DATETIME"]
+        self.assertRegex(day, r"^\d{1,2}$")
+        self.assertIn(month, s.MONTHS["DE"])
+        self.assertNotEqual((day, month), ("22", "Dezember"))
+        e = s.SurrogateEngine("DE", seed=4, backend="pool")      # same shift as res
+        self.assertEqual("%s. %s" % (day, month), e._date("22. Dezember"))
 
 if __name__ == "__main__":
     unittest.main()

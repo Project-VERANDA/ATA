@@ -154,6 +154,122 @@ POOLS: Dict[str, Dict[str, List[str]]] = {
 _ALL_WEEKDAYS = {d.casefold() for lang in POOLS.values() for d in lang["weekday"]}
 
 
+# --- Dates, ages, organisations: shape-preserving helpers --------------------
+# Dates are not replaced by a random full date any more. Every engine (= one
+# document) picks ONE random shift; each date-like part of a DATETIME entity
+# is shifted by it and written back in its original form. Intervals stay
+# intact ("two weeks later"), weekdays agree with shifted dates, and text that
+# carries no date information ("gestern", "an Weihnachten") is left as is.
+MONTHS: Dict[str, List[str]] = {
+    "EN": "January February March April May June July August September October November December".split(),
+    "DE": "Januar Februar März April Mai Juni Juli August September Oktober November Dezember".split(),
+    "FR": "janvier février mars avril mai juin juillet août septembre octobre novembre décembre".split(),
+    "ES": "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split(),
+    "IT": "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split(),
+}
+_MONTH_LOOKUP: Dict[str, Tuple[str, int, bool]] = {}      # word -> (lang, index, abbreviated)
+for _lang, _names in MONTHS.items():
+    for _i, _name in enumerate(_names):
+        _MONTH_LOOKUP.setdefault(_name.casefold(), (_lang, _i, False))
+        if len(_name) > 4:
+            _MONTH_LOOKUP.setdefault(_name[:3].casefold(), (_lang, _i, True))
+_MONTH_RE = "|".join(sorted((re.escape(w) for w in _MONTH_LOOKUP), key=len, reverse=True))
+_WEEKDAY_LOOKUP: Dict[str, Tuple[str, int]] = {}
+for _lang, _pools in POOLS.items():
+    for _i, _name in enumerate(_pools["weekday"]):
+        _WEEKDAY_LOOKUP.setdefault(_name.casefold(), (_lang, _i))
+_WEEKDAY_RE = "|".join(sorted((re.escape(w) for w in _WEEKDAY_LOOKUP), key=len, reverse=True))
+_YEAR = r"(?:1[89]\d\d|20\d\d)"
+
+
+def _cased(template: str, value: str) -> str:
+    """Gives ``value`` the capitalisation of ``template`` (upper, lower or title)."""
+    if len(template) > 1 and template.isupper():
+        return value.upper()
+    if template[:1].islower():
+        return value.lower()
+    return value[:1].upper() + value[1:]
+
+
+def _ordinal_en(n: int) -> str:
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return "%d%s" % (n, suffix)
+
+
+def _num_words() -> Dict[str, Dict[int, str]]:
+    """Number words 0-99 for the languages whose ages are written out in words."""
+    de_units = ("null eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf dreizehn "
+                "vierzehn fünfzehn sechzehn siebzehn achtzehn neunzehn").split()
+    de_tens = "zwanzig dreißig vierzig fünfzig sechzig siebzig achtzig neunzig".split()
+    en_units = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                "fourteen fifteen sixteen seventeen eighteen nineteen").split()
+    en_tens = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+    de, en = {}, {}
+    for n in range(100):
+        if n < 20:
+            de[n], en[n] = de_units[n], en_units[n]
+        else:
+            t, u = divmod(n, 10)
+            de[n] = de_tens[t - 2] if not u else ("ein" if u == 1 else de_units[u]) + "und" + de_tens[t - 2]
+            en[n] = en_tens[t - 2] if not u else en_tens[t - 2] + "-" + en_units[u]
+    return {"DE": de, "EN": en}
+
+
+NUM_WORDS = _num_words()
+_WORD_TO_NUM: Dict[str, Tuple[str, int]] = {}
+for _lang, _words in NUM_WORDS.items():
+    for _n, _w in _words.items():
+        _WORD_TO_NUM.setdefault(_w, (_lang, _n))
+        _WORD_TO_NUM.setdefault(_w.replace("-", " "), (_lang, _n))
+_WORD_TO_NUM.setdefault("ein", ("DE", 1))
+_NUM_WORD_RE = "|".join(sorted((re.escape(w) for w in _WORD_TO_NUM), key=len, reverse=True))
+# Decades: "Mitte vierzig", "in den Fünfzigern", "early forties", "mid-40s"
+_DECADES_EN = {20: "twenties", 30: "thirties", 40: "forties", 50: "fifties", 60: "sixties",
+               70: "seventies", 80: "eighties", 90: "nineties"}
+_DECADE_EN_LOOKUP = {v: k for k, v in _DECADES_EN.items()}
+
+#: Age groups: a surrogate age stays in the group of the original age.
+AGE_GROUPS = ((0, 1), (2, 12), (13, 17), (18, 29), (30, 64), (65, 89), (90, 99))
+
+
+def _age_group(age: int) -> Tuple[int, int]:
+    for low, high in AGE_GROUPS:
+        if low <= age <= high:
+            return low, high
+    return AGE_GROUPS[-1]
+
+
+#: Organisation words kept in the surrogate so a clinic stays a clinic, etc.
+ORG_SUFFIXES = ("GmbH & Co. KG", "GmbH", "gGmbH", "AG", "KG", "e.V.", "eG", "Inc.", "Inc", "Ltd.",
+                "Ltd", "LLC", "Corp.", "plc", "SA", "S.A.", "SARL", "S.L.", "S.p.A.", "SpA")
+ORG_PREFIX_WORDS = ("Universitätsklinikum", "Uniklinikum", "Uniklinik", "Klinikum", "Krankenhaus",
+                    "Klinik", "Praxis", "Arztpraxis", "Pflegeheim", "Seniorenheim", "Universität",
+                    "Hochschule", "Fachhochschule", "Gymnasium", "Gesamtschule", "Realschule",
+                    "Grundschule", "Berufsschule", "Schule", "Kindergarten", "Kita", "Sparkasse",
+                    "Volksbank", "Stadtwerke", "Jobcenter", "Landratsamt", "Rathaus", "Amtsgericht",
+                    "Clinique", "Clínica", "Hôpital", "Hospital", "Universidad", "Université",
+                    "Università", "Ospedale", "University of")
+ORG_SUFFIX_WORDS = ("Hospital", "Medical Center", "Clinic", "University", "College", "School",
+                    "High School", "Bank", "Insurance")
+
+#: Relatives are replaced within the same gender and number, so articles and
+#: verbs still agree ("meine Frau" -> "meine Schwester", "zwei Kinder" -> "zwei Söhne").
+RELATION_GROUPS: Dict[str, Dict[str, List[str]]] = {
+    "DE": {"f": "Frau Mutter Schwester Tochter Tante Oma Großmutter Cousine Nichte Partnerin Freundin".split(),
+           "m": "Mann Vater Bruder Sohn Onkel Opa Großvater Cousin Neffe Partner Freund".split(),
+           "pl": "Kinder Eltern Geschwister Söhne Töchter Enkel Enkelkinder Brüder Schwestern".split()},
+    "EN": {"f": "wife mother sister daughter aunt grandmother niece girlfriend partner".split(),
+           "m": "husband father brother son uncle grandfather nephew boyfriend partner".split(),
+           "pl": "children kids parents siblings sons daughters brothers sisters grandchildren".split()},
+    "FR": {"f": ["femme", "mère", "sœur", "fille", "tante", "grand-mère", "nièce", "cousine"],
+           "m": ["mari", "père", "frère", "fils", "oncle", "grand-père", "neveu", "cousin"],
+           "pl": ["enfants", "parents", "frères", "sœurs", "petits-enfants"]},
+    "ES": {"f": "esposa madre hermana hija tía abuela sobrina prima".split(),
+           "m": "esposo padre hermano hijo tío abuelo sobrino primo".split(),
+           "pl": "hijos padres hermanos hermanas abuelos nietos".split()},
+}
+
+
 def _pool(lang: str, kind: str) -> List[str]:
     """Pool for ``lang`` with English fallback for unsupported languages."""
     return (POOLS.get(lang) or POOLS["EN"])[kind]
@@ -351,6 +467,8 @@ class SurrogateEngine:
         self._first: Dict[str, str] = {}                       # hash(first name) -> fake
         self._last: Dict[str, str] = {}                        # hash(last name) -> fake
         self.backend = self._make_backend(backend, seed is not None)
+        self._unchanged_dates = 0
+        self._pick_shift()
 
     def _make_backend(self, requested: str, seeded: bool) -> PoolBackend:
         if requested != "pool":
@@ -408,15 +526,256 @@ class SurrogateEngine:
         parts = [first(t) for t in tokens[:-1]] + [last(tokens[-1])]
         return self._match_case(original, " ".join(parts))
 
+    # -- dates -------------------------------------------------------------------
+    def _pick_shift(self) -> None:
+        """One shift per engine: 400-1100 days either way, chosen so that the
+        year, the month and the weekday of every shifted date all change."""
+        while True:
+            days = self.rng.randrange(400, 1100) * self.rng.choice((-1, 1))
+            months = int(round(days / 30.4375))
+            if days % 7 and months % 12:
+                break
+        self._shift_days, self._shift_months = days, months
+        self._shift_years = int(round(days / 365.25)) or (1 if days > 0 else -1)
+        self._shift_hours = self.rng.choice((-3, -2, -1, 1, 2, 3))
+
+    def _shift(self, d: date) -> date:
+        return d + timedelta(days=self._shift_days)
+
+    def _month_name(self, template: str, index: int, abbreviated: bool, lang: str) -> str:
+        name = MONTHS[lang][index]
+        if abbreviated:
+            name = name[:3]
+        return _cased(template, name)
+
+    def _shift_month(self, month_word: str, year: Optional[int] = None) -> Tuple[str, Optional[int]]:
+        lang, idx, abbr = _MONTH_LOOKUP[month_word.rstrip(".").casefold()]
+        total = idx + self._shift_months + (year or 0) * 12
+        new_year, new_idx = divmod(total, 12) if year is not None else (None, total % 12)
+        return self._month_name(month_word, new_idx, abbr, lang), new_year
+
     def _date(self, original: str) -> str:
-        norm = _norm(original)
-        if norm in _ALL_WEEKDAYS:
-            days = _pool(self.lang, "weekday")
-            return self._unique("weekday", lambda: self.rng.choice(days), original)
-        if re.fullmatch(r"\d{4}", norm):                # a bare year
-            return str(self.rng.randrange(1950, 2026))
-        base = date(1950, 1, 1) + timedelta(days=self.rng.randrange(0, 365 * 75))
-        return base.strftime(DATE_PATTERNS.get(self.lang, DEFAULT_DATE_PATTERN))
+        """Shifts every date-like part of a DATETIME entity, keeping its form."""
+        if not original.strip():                       # no original known: plain fake date
+            base = date(1950, 1, 1) + timedelta(days=self.rng.randrange(0, 365 * 75))
+            return base.strftime(DATE_PATTERNS.get(self.lang, DEFAULT_DATE_PATTERN))
+        done: List[str] = []
+
+        def keep(value: str) -> str:                   # protects replaced parts from later rules
+            done.append(value)
+            return "\x00%d\x00" % (len(done) - 1)
+
+        def yy(text: str) -> int:
+            n = int(text)
+            return n if len(text) == 4 else (2000 + n if n <= 30 else 1900 + n)
+
+        def put_year(new: int, like: str) -> str:
+            return str(new) if len(like) == 4 else "%02d" % (new % 100)
+
+        def pad(n: int, like: str) -> str:
+            return "%02d" % n if len(like) == 2 else str(n)
+
+        s = original
+        # 1) ISO 2020-03-12
+        def iso(m):
+            try:
+                d = self._shift(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            except ValueError:
+                return m.group(0)
+            return keep("%04d-%02d-%02d" % (d.year, d.month, d.day))
+        s = re.sub(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", iso, s)
+
+        # 2) numeric d.m.y / d/m/y / d-m-y (m/d/y in English when unambiguous or default)
+        def numeric(m):
+            a, sep, b, sep2, y = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            if sep != sep2:
+                return m.group(0)
+            first, second = int(a), int(b)
+            month_first = sep == "/" and self.lang == "EN" and second <= 31 and first <= 12
+            if first > 12:
+                month_first = False
+            elif second > 12:
+                month_first = True
+            day, month = (second, first) if month_first else (first, second)
+            try:
+                d = self._shift(date(yy(y), month, day))
+            except ValueError:
+                return m.group(0)
+            p1, p2 = (d.month, d.day) if month_first else (d.day, d.month)
+            return keep(pad(p1, a) + sep + pad(p2, b) + sep + put_year(d.year, y))
+        s = re.sub(r"\b(\d{1,2})([./-])(\d{1,2})([./-])(\d{4}|\d{2})\b", numeric, s)
+
+        # 3) day and month without year: "3.5." / "03.05."
+        def day_month(m):
+            try:
+                d = self._shift(date(2000, int(m.group(2)), int(m.group(1))))
+            except ValueError:
+                return m.group(0)
+            return keep(pad(d.day, m.group(1)) + "." + pad(d.month, m.group(2)) + ".")
+        s = re.sub(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(?!\d)", day_month, s)
+
+        # 4) written dates: "12. März 1980", "12 de marzo", "March 12th, 2020", "12th of March"
+        month = r"(?P<mon>%s)\.?" % _MONTH_RE
+
+        def written(m):
+            g = m.groupdict()
+            mon = g["mon"]
+            lang, idx, abbr = _MONTH_LOOKUP[mon.casefold()]
+            year_txt = g.get("year")
+            try:
+                d = self._shift(date(int(year_txt) if year_txt else 2000, idx + 1, int(g["day"])))
+            except ValueError:
+                return m.group(0)
+            new_mon = self._month_name(mon, d.month - 1, abbr, lang)
+            new_day = _ordinal_en(d.day) if g.get("suf") else (
+                "%02d" % d.day if g["day"].startswith("0") else str(d.day))
+            pieces = {"mon": new_mon, "day": new_day, "suf": "", "year": str(d.year) if year_txt else None}
+            out, base = m.group(0), m.start()
+            for key in sorted((k for k, v in pieces.items() if v is not None and m.group(k) is not None),
+                              key=lambda k: m.start(k), reverse=True):
+                out = out[:m.start(key) - base] + pieces[key] + out[m.end(key) - base:]
+            return keep(out)
+        day_first = (r"\b(?P<day>\d{1,2})(?P<suf>st|nd|rd|th)?\.?\s+(?:of\s+|de\s+)?" + month +
+                     r"(?:,?\s+(?:de\s+)?(?P<year>%s))?\b" % _YEAR)
+        month_first = (r"\b" + month + r"\s+(?P<day>\d{1,2})(?P<suf>st|nd|rd|th)?\b" +
+                       r"(?:,?\s+(?P<year>%s))?" % _YEAR)
+        s = re.sub(day_first, written, s, flags=re.IGNORECASE)
+        s = re.sub(month_first, written, s, flags=re.IGNORECASE)
+
+        # 5) month (+ year): "März 1980", "im März", "March"
+        def month_year(m):
+            word, year = m.group("mon"), m.group("year")
+            new_word, new_year = self._shift_month(word, int(year) if year else None)
+            tail = m.group(0)[len(word):]
+            if year:
+                tail = tail[: tail.rfind(year)] + str(new_year)
+            return keep(new_word + tail)
+        s = re.sub(r"\b" + month + r"(?:\s+(?:de\s+)?(?P<year>%s))?\b" % _YEAR, month_year, s,
+                   flags=re.IGNORECASE)
+
+        # 6) years on their own: "1999", "seit 2010", "'99" is left alone
+        s = re.sub(r"\b%s\b" % _YEAR, lambda m: keep(str(int(m.group(0)) + self._shift_years)), s)
+
+        # 7) weekdays move by the same shift as dates
+        def weekday(m):
+            lang, idx = _WEEKDAY_LOOKUP[m.group(0).casefold()]
+            name = POOLS[lang]["weekday"][(idx + self._shift_days) % 7]
+            return keep(_cased(m.group(0), name))
+        s = re.sub(r"\b(?:%s)\b" % _WEEKDAY_RE, weekday, s, flags=re.IGNORECASE)
+
+        # 8) clock times: "3 pm", "10:30 a.m." first, then "14:30", "14 Uhr"
+        def clock12(m):
+            h = int(m.group(1))
+            h24 = (h % 12 + (12 if m.group(3).lower().startswith("p") else 0) + self._shift_hours) % 24
+            h12 = h24 % 12 or 12
+            ampm = ("pm" if h24 >= 12 else "am")
+            if "." in m.group(3):
+                ampm = ampm[0] + "." + ampm[1] + "."
+            return keep(str(h12) + (m.group(2) or "") + m.group(0)[len(m.group(1)) + len(m.group(2) or ""):
+                                                                 -len(m.group(3))] + _cased(m.group(3), ampm))
+        s = re.sub(r"\b(1[0-2]|0?[1-9])(:[0-5]\d)?\s*(a\.m\.|p\.m\.|am|pm)(?!\w)", clock12, s,
+                   flags=re.IGNORECASE)
+
+        def clock(m):
+            h = (int(m.group(1)) + self._shift_hours) % 24
+            return keep(pad(h, m.group(1)) + m.group(0)[len(m.group(1)):])
+        s = re.sub(r"\b([01]?\d|2[0-3])(?=:[0-5]\d\b|\s*Uhr\b|\s*h\b)", clock, s)
+
+        if not done:                                  # nothing date-like: keep the wording
+            self._unchanged_dates += 1
+            return original
+        return re.sub("\x00(\\d+)\x00", lambda m: done[int(m.group(1))], s)
+
+    # -- ages --------------------------------------------------------------------
+    def _new_age(self, age: int) -> int:
+        """A different age in the same age group (child stays child, senior stays senior)."""
+        low, high = _age_group(age)
+        spread = 2 if high <= 17 else 5
+        options = [a for a in range(max(low, age - spread), min(high, age + spread) + 1) if a != age]
+        if not options:
+            options = [a for a in range(low, high + 1) if a != age] or [age + 1]
+        return self.rng.choice(options)
+
+    def _age(self, original: str) -> str:
+        """Ages keep their group and their form: digits, words or decades."""
+        if not original.strip():
+            return str(self.rng.randrange(18, 91))
+        # decades: "Mitte vierzig", "in den Fünfzigern", "early forties", "mid-40s"
+        m = re.search(r"\b(?P<word>zwanzig|dreißig|vierzig|fünfzig|sechzig|siebzig|achtzig|neunzig)"
+                      r"(?P<end>er|ern|ers)?\b", original, re.IGNORECASE)
+        if m and (m.group("end") or re.search(r"\b(anfang|mitte|ende|über|unter)\b", original, re.I)):
+            decade = _WORD_TO_NUM[m.group("word").lower()][1]
+            new = self._new_decade(decade)
+            word = _cased(m.group("word"), NUM_WORDS["DE"][new])
+            return original[:m.start()] + word + (m.group("end") or "") + original[m.end():]
+        m = re.search(r"\b(%s)\b" % "|".join(_DECADE_EN_LOOKUP), original, re.IGNORECASE)
+        if m:
+            new = self._new_decade(_DECADE_EN_LOOKUP[m.group(1).lower()])
+            return original[:m.start()] + _cased(m.group(1), _DECADES_EN[new]) + original[m.end():]
+        m = re.search(r"\b([2-9]0)(['’]?s)\b", original)
+        if m:
+            new = self._new_decade(int(m.group(1)))
+            return original[:m.start()] + str(new) + m.group(2) + original[m.end():]
+        m = re.search(r"\b(?:anfang|mitte|ende|early|mid|late)[\s-]+([2-9]0)\b", original, re.IGNORECASE)
+        if m:
+            new = self._new_decade(int(m.group(1)))
+            return original[:m.start(1)] + str(new) + original[m.end(1):]
+        # plain numbers
+        m = re.search(r"\d{1,3}", original)
+        if m:
+            return original[:m.start()] + str(self._new_age(int(m.group(0)))) + original[m.end():]
+        m = re.search(r"\b(%s)\b" % _NUM_WORD_RE, original, re.IGNORECASE)
+        if m:
+            lang, n = _WORD_TO_NUM[m.group(1).lower()]
+            new = self._new_age(n)
+            word = NUM_WORDS[lang][new]
+            if lang == "EN" and " " in m.group(1):
+                word = word.replace("-", " ")
+            return original[:m.start()] + _cased(m.group(1), word) + original[m.end():]
+        return str(self.rng.randrange(18, 91))
+
+    def _new_decade(self, decade: int) -> int:
+        low, high = _age_group(decade + 5)
+        options = [d for d in range(20, 100, 10) if d != decade and low <= d + 5 <= high]
+        # neighbouring decade in the same group; 90+ is one group, so it stays
+        options = [d for d in options if abs(d - decade) == 10] or options or [min(decade, 90)]
+        return self.rng.choice(options)
+
+    # -- relatives ---------------------------------------------------------------
+    def _relation(self, original: str) -> str:
+        """Replaces the relation word within its gender/number group, keeping the rest."""
+        groups = RELATION_GROUPS.get(self.lang) or RELATION_GROUPS["EN"]
+        for m in re.finditer(r"[\w-]+", original):
+            token = m.group(0).casefold()
+            for group, words in groups.items():
+                lowered = [w.casefold() for w in words]
+                # exact word, or a German compound ending in it ("Ehefrau", "Schwiegermutter")
+                hit = token in lowered or (self.lang == "DE" and any(
+                    token.endswith(w) and len(token) > len(w) + 2 for w in lowered))
+                if hit:
+                    choices = [w for w in words if w.casefold() != token]
+                    new = self._unique("relation_" + group, lambda: self.rng.choice(choices), m.group(0))
+                    return original[:m.start()] + _cased(m.group(0), new) + original[m.end():]
+        words = _pool(self.lang, "relation")
+        return self._unique("relation", lambda: self.rng.choice(words), original)
+
+    # -- organisations -----------------------------------------------------------
+    def _org(self, original: str) -> str:
+        """Keeps what kind of organisation it is: a clinic stays a clinic, a GmbH a GmbH."""
+        b = self.backend
+        for suffix in ORG_SUFFIXES:
+            if re.search(r"(?<!\w)%s(?!\w)" % re.escape(suffix), original):
+                return self._unique("org", lambda: "%s %s" % (b.last_name(), suffix), original)
+        for word in sorted(ORG_SUFFIX_WORDS, key=len, reverse=True):
+            m = re.search(r"(?<!\w)%s$" % re.escape(word), original.strip(), re.IGNORECASE)
+            if m:
+                return self._unique("org", lambda: "%s %s" % (b.city(), m.group(0)), original)
+        for word in sorted(ORG_PREFIX_WORDS, key=len, reverse=True):
+            m = re.search(r"(?<!\w)%s(?!\w)" % re.escape(word), original, re.IGNORECASE)
+            if m:
+                kind = m.group(0)
+                return self._unique("org", lambda: "%s %s" % (kind, b.city()), original)
+        return self._unique("org", b.company, original)
 
     def _generate(self, tag: str, original: str) -> str:
         """Creates a fresh fake for one entity (no caching)."""
@@ -428,10 +787,10 @@ class SurrogateEngine:
             local = unicodedata.normalize("NFKD", local).encode("ascii", "ignore").decode()
             return "%s@%s" % (re.sub(r"[^a-z0-9._-]", "", local) or "user", b.safe_domain())
         if tag == "NAME_RELATIVE":
-            words = _pool(self.lang, "relation")
-            return self._unique("relation", lambda: rng.choice(words), original)
+            return self._relation(original) if original.strip() else \
+                self._unique("relation", lambda: rng.choice(_pool(self.lang, "relation")), original)
         if tag == "ORGANISATION":
-            return self._unique("org", b.company, original)
+            return self._org(original)
         if tag in ("CITY", "LOCATION"):
             return self._unique("city", b.city, original)
         if tag == "COUNTRY":
@@ -445,7 +804,7 @@ class SurrogateEngine:
         if tag == "DATETIME":
             return self._date(original)
         if tag == "AGE":
-            return str(rng.randrange(18, 91))
+            return self._age(original)
         if tag == "PHONE":
             return b.phone()
         if tag == "URL":
@@ -488,6 +847,7 @@ class SurrogateEngine:
         if len(text) > MAX_TEXT_CHARS:
             raise ValueError("text too large")
         with self._lock:
+            self._unchanged_dates = 0                  # counted per call
             warnings = list(self.warnings)
             originals = self._originals_by_tag(entity_map, warnings)
             counts: Dict[str, int] = {}
@@ -501,6 +861,7 @@ class SurrogateEngine:
                     reliable[tag] = known
                 elif known is not None:
                     warnings.append("entity_count_mismatch:%s" % tag)
+            overrides = self._joined_dates(text, reliable.get("DATETIME"))
             seen: Dict[str, int] = {}
             registry: Dict[str, List[str]] = {}
             replaced = 0
@@ -515,13 +876,38 @@ class SurrogateEngine:
                 seen[tag] = n + 1
                 known = reliable.get(tag)
                 original = known[n] if known is not None else None
-                value = self._value(tag, original) if original is not None else self._generate(tag, "")
+                if tag == "DATETIME" and n in overrides:
+                    value = overrides[n]
+                else:
+                    value = self._value(tag, original) if original is not None else self._generate(tag, "")
                 registry.setdefault(raw, []).append(value)
                 replaced += 1
                 return value
 
             result = PLACEHOLDER_RE.sub(repl, text)
+        if self._unchanged_dates:
+            warnings.append("datetime_kept_unchanged:%d" % self._unchanged_dates)
         return SurrogateResult(result, registry, sorted(set(warnings)), self.backend.name, replaced)
+
+    def _joined_dates(self, text: str, originals: Optional[List[str]]) -> Dict[int, str]:
+        """Day and month detected as two DATETIME entities ("22" + "Dezember") are
+        shifted as one date; returns {DATETIME index: value}."""
+        if not originals:
+            return {}
+        spots = [m for m in PLACEHOLDER_RE.finditer(text) if canonical_tag(m.group(1)) == "DATETIME"]
+        out: Dict[int, str] = {}
+        for i in range(min(len(spots), len(originals)) - 1):
+            gap = text[spots[i].end():spots[i + 1].start()]
+            day, rest = originals[i].strip(), originals[i + 1].strip()
+            if (i in out or not re.fullmatch(r"\.?\s*", gap) or not re.fullmatch(r"\d{1,2}\.?", day)
+                    or not re.match(r"(?:%s)\.?(?:\s|$)" % _MONTH_RE, rest, re.IGNORECASE)):
+                continue
+            joined = self._date("%s. %s" % (day.rstrip("."), rest))
+            m = re.match(r"(\d{1,2})\.\s+(.*)$", joined)
+            if m and joined != "%s. %s" % (day.rstrip("."), rest):
+                out[i] = m.group(1) + ("." if day.endswith(".") else "")
+                out[i + 1] = m.group(2)
+        return out
 
     @staticmethod
     def _originals_by_tag(entity_map: Optional[Mapping[str, Sequence[str]]],
@@ -545,6 +931,51 @@ class SurrogateEngine:
 
 
 # --- Convenience wrappers -----------------------------------------------------
+def restore_originals(placeholder_text: str, entity_map: Optional[Mapping[str, Sequence[str]]]) -> Optional[str]:
+    """Puts the original values back into ``[TAG]`` placeholders (document order per tag).
+
+    Returns None when the map does not match the placeholders (e.g. text was edited).
+    """
+    originals = SurrogateEngine._originals_by_tag(entity_map, [])
+    counts: Dict[str, int] = {}
+    for m in PLACEHOLDER_RE.finditer(placeholder_text):
+        tag = canonical_tag(m.group(1))
+        counts[tag] = counts.get(tag, 0) + 1
+    if any(len(originals.get(tag, ())) != n for tag, n in counts.items() if tag in SUPPORTED_TAGS):
+        return None
+    seen: Dict[str, int] = {}
+
+    def repl(m: "re.Match[str]") -> str:
+        tag = canonical_tag(m.group(1))
+        if tag not in SUPPORTED_TAGS:
+            return m.group(0)
+        i = seen.get(tag, 0)
+        seen[tag] = i + 1
+        return originals[tag][i]
+    return PLACEHOLDER_RE.sub(repl, placeholder_text)
+
+
+def leaked_originals(output: str, surrogate_text: str,
+                     entity_map: Optional[Mapping[str, Sequence[str]]]) -> List[str]:
+    """Original values that were replaced in ``surrogate_text`` but reappear in ``output``.
+
+    Values that the surrogate text itself still contains (kept on purpose, e.g.
+    "gestern") and very short values are ignored. Returns tags only, never values.
+    """
+    leaks = []
+    for tag, values in SurrogateEngine._originals_by_tag(entity_map, []).items():
+        for value in values:
+            v = " ".join(value.split())
+            if len(v) < 3 and not (v.isdigit() and len(v) >= 3):
+                continue
+            pattern = r"(?<!\w)%s(?!\w)" % re.escape(v)
+            if re.search(pattern, surrogate_text, re.IGNORECASE):
+                continue
+            if re.search(pattern, output, re.IGNORECASE):
+                leaks.append(tag)
+    return sorted(set(leaks))
+
+
 def apply_surrogates(text: str, entity_map: Optional[Mapping[str, Sequence[str]]] = None,
                      lang: Optional[str] = "EN", seed: Optional[int] = None,
                      backend: str = "auto",

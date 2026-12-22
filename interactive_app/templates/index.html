@@ -563,8 +563,9 @@
                 <h3>Anonymized Text</h3>
                 <textarea id="anonymized-text" class="text-area" placeholder="Anonymized text will appear here..." readonly></textarea>
                 <div id="tts-container" class="hidden" style="display: flex; gap: 10px; justify-content: center; margin-top: 15px;">
-                     <button id="surrogate-btn" class="button">Surrogate</button>
-                     <button id="rephrase-btn" class="button">Rephrase</button>
+                     <button id="surrogate-btn" class="button" title="Replace placeholders with realistic fake values (local, no LLM)">Surrogate</button>
+                     <button id="surrogate-llm-btn" class="button" disabled title="Surrogates, then the LLM fixes grammar around them (the LLM never sees the original values)">Surrogate + LLM</button>
+                     <button id="rephrase-btn" class="button" disabled title="Rephrase the text with the LLM">Rephrase</button>
                      <button id="generate-speech-btn" class="button">Synthetic Audio</button>
                      <button id="process-org-audio-btn" class="button">Process Audio</button>
                 </div>
@@ -647,6 +648,29 @@
             <div class="modal-footer">
                 <a href="https://example.com/survey" target="_blank" class="modal-cta-btn" id="survey-link">Take Survey →</a>
                 <span class="modal-dismiss-link" id="modal-dismiss-link">Maybe later</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Consent before text is sent to the configured LLM (Rephrase, Surrogate + LLM) -->
+    <div id="llm-consent-modal" class="modal-overlay">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div class="modal-icon">🔒</div>
+                <h2>Send text to the LLM?</h2>
+            </div>
+            <div class="modal-body">
+                <p id="llm-consent-what"></p>
+                <p>Configured LLM: <strong id="llm-consent-model"></strong> at <strong id="llm-consent-host"></strong></p>
+                <p>Only continue if you trust this service with this data, for example a model running on
+                   this computer or your institution's own service.</p>
+                <label style="display:flex; gap:8px; align-items:center; cursor:pointer;">
+                    <input type="checkbox" id="llm-consent-remember"> Don't ask again in this browser
+                </label>
+            </div>
+            <div class="modal-footer">
+                <button class="modal-cta-btn" id="llm-consent-ok" style="border:none; cursor:pointer;">Send</button>
+                <span class="modal-dismiss-link" id="llm-consent-cancel">Cancel</span>
             </div>
         </div>
     </div>
@@ -818,7 +842,73 @@
             }
         }
 
-        on('surrogate-btn', async () => {
+        // LLM features are offered only when the server has an LLM configured (.env).
+        let llmAvailable = false;
+        let llmInfo = {};
+        (async () => {
+            try {
+                const resp = await fetch('/llm_status');
+                llmInfo = resp.ok ? await resp.json() : {};
+                llmAvailable = llmInfo.available === true;
+            } catch (e) { llmAvailable = false; }
+            const hint = 'No LLM configured (set CHAT_AI_API_KEY, CHAT_AI_ENDPOINT and CHAT_AI_MODEL in .env)';
+            for (const id of ['rephrase-btn', 'surrogate-llm-btn']) {
+                const btn = document.getElementById(id);
+                if (!btn) continue;
+                btn.disabled = !llmAvailable;
+                if (!llmAvailable) btn.title = hint;
+            }
+        })();
+
+        // Asks before anything is sent to the LLM; "don't ask again" is remembered per action.
+        const LLM_CONSENT_TEXT = {
+            surrogate: '"Surrogate + LLM" sends the original dialogue, including the sensitive values ' +
+                'that were detected, together with the version with fake values to the LLM, so that ' +
+                'it can make the result consistent. Answers that bring back an original value are discarded.',
+            rephrase: '"Rephrase" sends the text in the "Anonymized Text" box to the LLM. If you edited ' +
+                'it or it still contains sensitive details, these are sent as well.'
+        };
+        function askLlmConsent(kind) {
+            const key = 'ataLlmConsent_' + kind;
+            try { if (localStorage.getItem(key) === '1') return Promise.resolve(true); } catch (e) {}
+            const modal = document.getElementById('llm-consent-modal');
+            document.getElementById('llm-consent-what').textContent = LLM_CONSENT_TEXT[kind];
+            document.getElementById('llm-consent-model').textContent = llmInfo.model || 'unknown model';
+            document.getElementById('llm-consent-host').textContent = llmInfo.endpoint_host || 'unknown server';
+            const remember = document.getElementById('llm-consent-remember');
+            remember.checked = false;
+            modal.classList.add('active');
+            return new Promise(resolve => {
+                const ok = document.getElementById('llm-consent-ok');
+                const cancel = document.getElementById('llm-consent-cancel');
+                const finish = (answer) => {
+                    modal.classList.remove('active');
+                    ok.removeEventListener('click', onOk);
+                    cancel.removeEventListener('click', onCancel);
+                    modal.removeEventListener('click', onOverlay);
+                    document.removeEventListener('keydown', onKey);
+                    if (answer && remember.checked) {
+                        try { localStorage.setItem(key, '1'); } catch (e) {}
+                    }
+                    resolve(answer);
+                };
+                const onOk = () => finish(true);
+                const onCancel = () => finish(false);
+                const onOverlay = (e) => { if (e.target === modal) finish(false); };
+                const onKey = (e) => { if (e.key === 'Escape') finish(false); };
+                ok.addEventListener('click', onOk);
+                cancel.addEventListener('click', onCancel);
+                modal.addEventListener('click', onOverlay);
+                document.addEventListener('keydown', onKey);
+            });
+        }
+
+        on('surrogate-btn', () => runSurrogates(false));
+        on('surrogate-llm-btn', async () => {
+            if (llmAvailable && await askLlmConsent('surrogate')) runSurrogates(true);
+        });
+
+        async function runSurrogates(llmPolish) {
             const text = anonymizedText.value;
             if (!text.trim()) {
                 updateStatus("No text to process.", true);
@@ -837,14 +927,28 @@
                     body: JSON.stringify({ 
                         text, 
                         session_id: currentSessionId, 
-                        lang: transcriptionLanguageSelect.value 
+                        lang: transcriptionLanguageSelect.value,
+                        llm_polish: llmPolish,
+                        llm_trusted: llmPolish      // consent was given in the popup
                     })
                 });
                 
                 const result = await response.json();
                 if (result.success) {
                     anonymizedText.value = result.surrogated_text;
-                    updateStatus("Surrogates applied successfully!", false);
+                    const w = result.warnings || [];
+                    if (llmPolish && !result.llm_polished) {
+                        const reason = {
+                            llm_polish_leaked_original: 'its answer contained an original value and was discarded',
+                            llm_polish_rejected: 'its answer changed the speaker lines or the length too much',
+                            llm_polish_failed: 'no answer from the LLM, see the server log',
+                            llm_unavailable: 'no LLM configured'
+                        }[w.find(x => x.startsWith('llm_polish') || x === 'llm_unavailable')] || 'no answer';
+                        updateStatus("Local surrogates applied; the LLM step was skipped (" + reason + ").", true);
+                    } else {
+                        updateStatus(llmPolish ? "Surrogates applied and polished by the LLM!"
+                                               : "Surrogates applied successfully!", false);
+                    }
                     // Reload download buttons
                     downloadBertBtn.disabled = false;
                 } else {
@@ -855,7 +959,7 @@
             } finally {
                 showLoader(false);
             }
-        });
+        }
 
         // Rephrase button - Use LLM to paraphrase text
         document.getElementById('rephrase-btn').addEventListener('click', async () => {
@@ -864,6 +968,7 @@
                 updateStatus("No text to rephrase.", true);
                 return;
             }
+            if (!llmAvailable || !(await askLlmConsent('rephrase'))) return;
             
             showLoader(true);
             try {
@@ -872,8 +977,7 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ 
                         text,
-                        model: 'medgemma',  // Or let user select model
-                        enabled: true
+                        enabled: true          // model: CHAT_AI_MODEL from the server's .env
                     })
                 });
                 
