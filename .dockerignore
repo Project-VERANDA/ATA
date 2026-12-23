@@ -1,58 +1,64 @@
-# Build outputs
-dist/
-build/
+# ============================================================================
+# Build-context exclusions for repo-root Docker builds.
+# Plan refs: AM-03. Contexts using this file: root Dockerfile,
+# docker/backend/Dockerfile, frontend/Dockerfile (all use context: .).
+#
+# Rules apply from the context root — patterns here previously used ../
+# escapes and root-anchored globs that Docker ignores, and *.json/*.txt
+# deletions would have stripped package.json, tsconfig.json and every
+# requirements file out of the build context entirely.
+# ============================================================================
 
-# Node modules (recreated during build)
-node_modules/
-
-# Data Mounts - CRITICAL (prevents 8GB context)
-../Data_Mount/
-../VERANDA_DataMount/
-../pipeline/audios/
-../pipeline/videos/
-../pipeline/transcripts/
-../ModelTraining/
-*.wav
-*.mp3
-*.flac
-*.ogg
-*.json
-*.audio
-*.txt
-
-# Git
+# --- Git ---
 .git/
 .gitignore
+.gitattributes
 
-# Environment
+# --- CI / metadata ---
+.github/
+**/.ipynb_checkpoints/
+
+# --- Environments & secrets (never enter an image) ---
 .env
 .env.*
+!.env.example
+secrets/
+ssl_certs/
 
-# IDE
+# --- Runtime data & media (8 GB+ context otherwise) ---
+data/
+jobs/
+uploads/
+logs/
+model_cache/
+
+# --- Media & bulk artefacts anywhere in the tree ---
+**/*.wav
+**/*.mp3
+**/*.mp4
+**/*.flac
+**/*.ogg
+**/*.webm
+**/*.m4a
+**/*.audio
+
+# --- Node (rebuilt inside the build stage) ---
+frontend/node_modules/
+
+# --- Vite build output ---
+frontend/dist/
+
+# --- Python bytecode / caches ---
+**/__pycache__/
+**/*.py[cod]
+
+# --- Editor noise ---
 .vscode/
 .idea/
-*.swp
-*.swo
+**/*.swp
 .DS_Store
 
-# Logs
-logs/
-*.log
-
-# Temporary
-tmp/
-temp/
-
-# Python
-__pycache__/
-*.pyc
-.pyo
-.pyd
-
-# Backup files
-*.backup
-*.bak
+# --- Backups ---
+**/*.bak
+**/*.backup
 *~
-
-# SSL certs (use secrets instead)
-../ssl_certs/
