@@ -1,11 +1,10 @@
 # ============================================================================
-# Dialogue Anonymizer Backend Dockerfile
+# Dialogue Anonymizer Backend Dockerfile (CPU/slim tier)
 # Uses Docker-specific requirements for build compatibility
+# Plan refs: A9.4, AM-06. Proxy arguments are build-time only — they are
+# NOT baked into the image, so runtime egress (including external LLM
+# calls) is never forced through a possibly-dead cluster proxy (F3).
 # ============================================================================
-
-ARG HTTP_PROXY
-ARG HTTPS_PROXY
-ARG NO_PROXY
 
 # Build arguments for optional features
 ARG BUILD_WEB=true
@@ -13,10 +12,12 @@ ARG DOWNLOAD_MODELS=false
 
 FROM python:3.12-slim-bookworm
 
-# Proxy configuration
-ENV HTTP_PROXY=${HTTP_PROXY}
-ENV HTTPS_PROXY=${HTTPS_PROXY}
-ENV NO_PROXY=${NO_PROXY}
+# Proxy configuration — ARG (not ENV): visible to the RUN commands below
+# during the build, not persisted in the runtime image. Pass empty values
+# (the compose defaults) to clear any inherited proxy for later stages.
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+ARG NO_PROXY=""
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TZ=UTC
 ENV PYTHONUNBUFFERED=1
@@ -47,10 +48,10 @@ RUN if [ "$BUILD_WEB" = "true" ]; then \
       pip install --no-cache-dir -r requirements-web.txt; \
     fi
 
-# Copy application code
+# Copy application code (audio_utils.py already arrives inside
+# interactive_app/; the previous hoisted copy to /app/ was a duplicate).
 COPY --chown=appuser:appgroup interactive_app/ ./interactive_app/
 COPY --chown=appuser:appgroup pipeline/ ./pipeline/
-COPY --chown=appuser:appgroup interactive_app/audio_utils.py ./audio_utils.py
 
 # Copy scripts from docker/scripts/
 COPY --chown=appuser:appgroup docker/scripts/ ./scripts/
