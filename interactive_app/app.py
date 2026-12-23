@@ -1356,7 +1356,6 @@ if BULK_ENABLED:
             _purge_batches()
     threading.Thread(target=_batch_sweeper, name='ata-batch-purge', daemon=True).start()
 
-
 @app.route('/download_text/<file_type>/<filename>')
 def download_text(file_type, filename):
     """Downloads text files (original, anonymized, LLM). Disabled unless ATA_ENABLE_FILE_DOWNLOADS=1."""
@@ -1364,40 +1363,30 @@ def download_text(file_type, filename):
         return api_error('feature_disabled', 'File downloads are disabled on this server.', 404)
     try:
         from process import ANONYM_FOLDER, LLM_ANONYM_FOLDER
-        
-        # ✅ FIX: Use absolute paths from process.py
+
         folder_map = {
             'original': app.config['UPLOAD_FOLDER'],
             'bert': str(ANONYM_FOLDER.absolute()),
             'llm': str(LLM_ANONYM_FOLDER.absolute())
         }
-        
+
         if file_type not in folder_map:
             return jsonify({'error': 'Invalid file type'}), 400
-        
+
         base_path = folder_map[file_type]
         safe_filename = secure_filename(filename)
         file_path = os.path.join(base_path, safe_filename)
-        
-        # Verify file exists within allowed directory
+
+        # No diagnostics in the response: this endpoint previously
+        # listed the uploads/ and anonym/ directories to any caller.
         if not os.path.exists(file_path):
-            logger.warning(f"File not found: {file_path}")
-            # Debug: Return what folders actually exist
-            return jsonify({
-                'error': 'File not found',
-                'file_path': file_path,
-                'exists': os.path.exists(file_path),
-                'base_path': base_path,
-                'available_folders': {
-                    'uploads': list(os.listdir(app.config['UPLOAD_FOLDER'])),
-                    'anonym': list(os.listdir(ANONYM_FOLDER)) if ANONYM_FOLDER.exists() else []
-                }
-            }), 404
-        
+            logger.warning("download_text: file not found (type=%s)", file_type)
+            return api_error('not_found', 'File not found.', 404)
+
         return send_file(file_path, as_attachment=True, download_name=safe_filename)
     except Exception as e:
-        logger.error(f"Error downloading text: {e}")
-        return jsonify({'error': str(e)}), 500
+        logger.error("download_text failed: %s", e, exc_info=True)
+        return api_error('internal_error', 'An unexpected server error occurred.', 500)
 
 @app.route('/download_speech/<filename>')
 def download_speech_route(filename):
