@@ -20,7 +20,7 @@
   "quickLoginCheckMilliSeconds": 1000,
   "maxDeltaTimeSeconds": 86400,
   "failureFactor": 30,
-  
+
   "roles": {
     "realm": [
       {
@@ -37,7 +37,7 @@
       }
     ]
   },
-  
+
   "clients": [
     {
       "clientId": "ata-client",
@@ -47,7 +47,7 @@
       "publicClient": true,
       "protocol": "openid-connect",
       "redirectUris": [
-        "https://transcriber.cloud.cci.charite.de/*",
+        "${ATA_PUBLIC_URL}/*",
         "http://localhost:*/*",
         "https://localhost:*/*"
       ],
@@ -64,7 +64,7 @@
       },
       "authenticationFlowBindingOverrides": {},
       "implicitFlowEnabled": false,
-      "directAccessGrantsEnabled": true,
+      "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "frontchannelLogout": true,
       "standardFlowEnabled": true
@@ -76,7 +76,7 @@
       "enabled": true,
       "publicClient": false,
       "protocol": "openid-connect",
-      "secret": "CHANGE_THIS_SECRET_IN_PRODUCTION",
+      "secret": "${ATA_BACKEND_CLIENT_SECRET}",
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
       "bearerOnly": false,
@@ -84,16 +84,14 @@
       "fullScopeAllowed": true
     }
   ],
-  
-  "defaultGroups": ["/researcher"],
-  
+
   "scopeMappings": [
     {
       "clientScope": "offline_access",
       "roles": ["offline_access"]
     }
   ],
-  
+
   "clientScopes": [
     {
       "name": "profile",
@@ -114,30 +112,9 @@
       }
     }
   ],
-  
+
   "internationalizationEnabled": false,
   "supportedLocales": [],
-  
-  "smtpServer": {},
-  
-  "users": [
-    {
-      "username": "admin",
-      "email": "luke.flanagan@bih-charite.de",
-      "firstName": "Admin",
-      "lastName": "User",
-      "enabled": true,
-      "emailVerified": true,
-      "credentials": [
-        {
-          "type": "password",
-          "value": "CHANGE_ADMIN_PASSWORD_HERE"
-        }
-      ],
-      "realmRoles": ["admin", "user"],
-      "clientRoles": {
-        "ata-client": ["admin"]
-      }
-    }
-  ]
+
+  "smtpServer": {}
 }
