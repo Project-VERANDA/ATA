@@ -26,7 +26,6 @@ services:
       - ./.env:/app/.env:ro
       # Mount scripts (allows updates without rebuild)
       - ./docker/scripts:/app/scripts:ro
-      - ./interactive_app/app.py:/app/app.py 
     environment:
       - PYTHONUNBUFFERED=1
       - TZ=UTC
@@ -34,8 +33,7 @@ services:
       - HUGGINGFACE_TOKEN=${HUGGINGFACE_TOKEN:-}
       - WHISPER_MODEL=${WHISPER_MODEL:-large}
       - FLASK_APP=interactive_app/app.py
-      - FLASK_RUN_HOST=0.0.0.0
-      - FLASK_RUN_PORT=5000
+      - FLASK_PORT=${FLASK_PORT:-5000}
     deploy:
       resources:
         reservations:
