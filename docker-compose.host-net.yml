@@ -1,4 +1,13 @@
-
+# =============================================================================
+# Host-network topology (shape 4, AM-04).
+#
+# WARNING: every service binds host ports. On a shared node this collides
+# with shape 2 (host nginx :443, conda Flask :5001) and with itself:
+# postgres :5432, redis :6379, Keycloak :8080+offset. Never run concurrently
+# with the base compose stack or the production host nginx on the same box.
+# Plaintext POSTGRES_PASSWORD below is acceptable for throwaway dev only;
+# the prod override swaps in Docker secrets.
+# =============================================================================  
 services:
   backend:
     build:
@@ -13,7 +22,6 @@ services:
     volumes:
       - ./pipeline:/app/pipeline:ro
       - ./interactive_app:/app/interactive_app:ro
-      - ./requirements-lock.txt:/app/requirements-lock.txt:ro
       - ./docker/backend/requirements.txt:/app/requirements.txt:ro
       - ./ssl_certs:/app/ssl_certs:ro
       - ./logs:/app/logs:rw
@@ -31,7 +39,9 @@ services:
     network_mode: "host"
     volumes:
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./ssl_certs:/etc/nginx/certs:ro
+      - ./docker/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./docker/nginx/tls-init.sh:/docker-entrypoint.d/40-ata-tls-init.sh:ro
+      - ./ssl_certs:/etc/nginx/ssl
     depends_on:
       - backend
     restart: unless-stopped
