@@ -67,4 +67,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD curl -f http://localhost:5000/health || exit 1
 
 ENTRYPOINT ["bash", "/app/scripts/entrypoint.sh"]
-CMD ["python", "-m", "flask", "run", "--host=0.0.0.0", "--port=5000"]
+# No --port here: entrypoint.sh exports FLASK_RUN_PORT from FLASK_PORT
+# (A9.5/AM-05), which `flask run` reads. A hardcoded --port would override it.
+CMD ["python", "-m", "flask", "run", "--host=0.0.0.0"]
