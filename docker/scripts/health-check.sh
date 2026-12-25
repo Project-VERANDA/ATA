@@ -24,9 +24,9 @@ echo -e "${BLUE}=== ATA Pipeline Health Check ===${NC}"
 echo "Timestamp: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 echo ""
 
-# Check backend (HTTPS - Flask runs with SSL)
+# Check backend (in-container HTTP; TLS terminates at the gateway, A9.5)
 echo -e "${BLUE}Checking Backend...${NC}"
-if curl -skf https://localhost:5001/health > /dev/null 2>&1; then
+if docker exec dialogue-anonymizer curl -sf "http://localhost:${FLASK_PORT:-5000}/health" > /dev/null 2>&1; then
     echo -e "${GREEN}✓ Backend healthy${NC}"
 else
     echo -e "${RED}✗ Backend unhealthy${NC}"
