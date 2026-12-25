@@ -1,6 +1,14 @@
 # =============================================================================
-# SECURITY HEADERS - PCI DSS / HIPAA Compliant
-# ATA Speech Anonymizer - Medical Data Processing
+# Security header snippet — canonical set for every ATA nginx config (A9.9).
+# Include at server level ONLY: add_header in any location block suppresses
+# inheritance of everything declared here (AM-07).
+#
+# AM-14 changes: X-XSS-Protection removed (deprecated, no effect in modern
+# browsers and can introduce vulnerabilities); the hardcoded
+# llm.cloud.cci.charite.de CSP host removed — the SPA talks only to the
+# Flask backend on the same origin, so connect-src 'self' is sufficient and
+# the CSP carries no deployment identity (A9.8); COOP/COEP dropped because
+# COOP:same-origin breaks Keycloak's iframe check-sso and popup login flows.
 # =============================================================================
 
 # Prevent MIME type sniffing
@@ -9,27 +17,25 @@ add_header X-Content-Type-Options "nosniff" always;
 # Clickjacking protection
 add_header X-Frame-Options "SAMEORIGIN" always;
 
-# XSS protection
-add_header X-XSS-Protection "1; mode=block" always;
-
 # Referrer policy
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
-# Content Security Policy (adjust domains as needed)
-# Allows scripts/styles from self + unsafe-inline (needed for React dev mode)
-# Connects to LLM API endpoint (your organization's cloud)
-add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://llm.cloud.cci.charite.de wss://llm.cloud.cci.charite.de; frame-ancestors 'self'; base-uri 'self'; form-action 'self';" always;
+# Content Security Policy — same-origin only. The browser never calls an
+# external LLM endpoint directly (external LLM calls are server-side from
+# Flask, F3), so connect-src stays 'self'. script-src 'self' is correct for
+# the Vite production bundle; add hashes if inline scripts are ever added.
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self';" always;
 
 # Permissions policy - restrict browser APIs
 add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
 
-# HSTS - UNCOMMENT IN PRODUCTION (currently in speech-anonymizer for now)
-# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+# HSTS — declare once per server block that terminates TLS (A9.9).
+# Add "preload" only once the domain is submitted to the preload list.
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
-# Cross-Origin headers (modern browser protections)
-add_header Cross-Origin-Embedder-Policy "require-corp" always;
-add_header Cross-Origin-Opener-Policy "same-origin" always;
+# Cross-origin resource policy (same-origin, harmless with redirect-based
+# Keycloak login; COOP/COEP intentionally omitted — see header note above).
 add_header Cross-Origin-Resource-Policy "same-origin" always;
 
-# Remove server token (hide nginx version)
+# Hide the nginx version token
 server_tokens off;
