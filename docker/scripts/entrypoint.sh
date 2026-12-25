@@ -119,5 +119,12 @@ echo ""
 log_info "Starting application: $@"
 echo ""
 
+# --- Port/TLS contract (A9.5 / AM-05) ---
+# FLASK_PORT is the single source for the in-container listen port; `flask
+# run` reads FLASK_RUN_PORT. TLS terminates at the gateway, so the
+# container serves plain HTTP (shape 3 container-TLS is not shipped yet).
+export FLASK_RUN_PORT="${FLASK_PORT:-5000}"
+export FLASK_RUN_HOST="0.0.0.0"
+
 # Execute the CMD passed by Docker
 exec "$@"
