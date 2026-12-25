@@ -12,18 +12,20 @@ services:
   nginx:
     profiles:
       - prod  # Only run with: docker-compose --profile prod up
+    image: nginx:1.25-alpine
     volumes:
       # Production nginx config (may differ from dev)
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      # Site configs
-      - ./docker/nginx/sites-available:/etc/nginx/conf.d/:ro
+      # Site configs (conf.d layout matching docker/nginx contents)
+      - ./docker/nginx/conf.d:/etc/nginx/conf.d:ro
       # Production SSL certificates (different path than dev - organization certs)
       # Ensure this points to your production cert location (NOT self-signed)
       - ${PROD_SSL_CERT_DIR:-./ssl_certs/prod}:/etc/nginx/ssl:ro
       # ALSO mount for setup_nginx.sh compatibility
       - ${PROD_SSL_CERT_DIR:-./ssl_certs/prod}:/etc/letsencrypt/live/transcriber.cloud.cci.charite.de/:ro
-      # Static files (read-only in production)
-      - ${STATIC_FILES_PATH:-./interactive_app/static}:/var/www/static:ro
+      # Static files (read-only in production) — target must match ata.conf's
+      # SPA root (/usr/share/nginx/html), not /var/www/static
+      - ${STATIC_FILES_PATH:-./interactive_app/static}:/usr/share/nginx/html:ro
       # Nginx logs with rotation
       - ./logs/nginx:/var/log/nginx
     deploy:
