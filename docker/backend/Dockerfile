@@ -47,9 +47,11 @@ EXPOSE 5000
 # Contract is plain HTTP on 5000 inside the compose network; TLS terminates
 # at the gateway (A9.5). python is used instead of curl to avoid assuming
 # curl is present in the NGC base.
+# Healthcheck follows the FLASK_PORT contract rather than a literal 5000.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=5)" || exit 1
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('FLASK_PORT', '5000'), timeout=5)" || exit 1
 
-# No --port here: entrypoint.sh exports FLASK_RUN_PORT from FLASK_PORT
-# (A9.5/AM-05), which `flask run` reads. A hardcoded --port overrides it.
-CMD ["python", "-m", "flask", "run", "--host=0.0.0.0"]
+# FLASK_PORT is the single contract source (A9.5/AM-05). Exec-form sh -c
+# so ${FLASK_PORT:-5000} expands at container start from the runtime
+# environment, not at build time.
+CMD ["sh", "-c", "exec python -m flask run --host=0.0.0.0 --port=\"${FLASK_PORT:-5000}\""]
