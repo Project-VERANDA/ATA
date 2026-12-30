@@ -60,6 +60,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
   redis:
     image: redis:7-alpine
@@ -67,6 +68,7 @@ services:
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
+    restart: unless-stopped
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
