@@ -81,7 +81,8 @@ services:
       interval: 30s
       timeout: 3s
       retries: 3
-      nginx:
+
+  nginx:
     # Gateway: TLS termination + SPA + reverse proxy to the anonymizer.
     # Config: docker/nginx/nginx.conf (main, resolver 127.0.0.11) and
     # docker/nginx/conf.d/ata.conf (SPA + proxy, upstream anonymizer:5000).
