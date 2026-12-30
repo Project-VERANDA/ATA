@@ -98,6 +98,7 @@ services:
       - /tmp:size=1G
       - /app/tmp:size=1G
       - /run:size=50M
+      - /etc/nginx/conf.d:size=1M
     cap_drop:
       - ALL
     cap_add:
